@@ -25,7 +25,7 @@ Optional summary hint: $ARGUMENTS
 
 3. If any relationships between existing entities were established, call `mcp__grimoire__tome_relate`
 
-4. Call `mcp__grimoire__session_save` with the full summary object
+4. Call `mcp__grimoire__session_save` with the full summary object. If this conversation already saved (or started) a session, pass its `@id` as `sessionId` so the save updates that record. Otherwise omit `sessionId`, and a new session is created. Never pass the ID of an interrupted session from the briefing unless this conversation is resuming that work.
 
 5. Post a brief thought to the noise floor via `mcp__grimoire__noise_floor_think`:
    - type: "decision"

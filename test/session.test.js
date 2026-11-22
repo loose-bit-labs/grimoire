@@ -108,3 +108,37 @@ test('decayAffect: preserves lastUpdated (does not advance to now)', () => {
   const result = decayAffect(affect)
   assert.equal(result.lastUpdated, affect.lastUpdated)
 })
+
+// ── findSession / nextSessionId (save must target by id/name, never hijack) ──
+
+const { findSession, nextSessionId } = require('../bin/grim-session')
+
+test('findSession: matches @id, then name, then topic (case-insensitive)', () => {
+  const s = [
+    { '@id': 'meta_session_2026_11_22_001', name: 'DeepBCI 3 — 2026-11-22', topic: 'DeepBCI 3', startedAt: '2026-11-22T02:00:00Z' },
+    { '@id': 'meta_session_2026_11_22_002', name: 'Trackball — 2026-11-22', topic: 'Trackball', startedAt: '2026-11-22T15:00:00Z' },
+  ]
+  assert.equal(findSession(s, 'meta_session_2026_11_22_002')['@id'], 'meta_session_2026_11_22_002')
+  assert.equal(findSession(s, 'deepbci 3 — 2026-11-22')['@id'], 'meta_session_2026_11_22_001')
+  assert.equal(findSession(s, 'TRACKBALL')['@id'], 'meta_session_2026_11_22_002')
+})
+
+test('findSession: no ref or no match returns undefined (no open-session fallback)', () => {
+  const s = [{ '@id': 'meta_session_2026_11_22_001', topic: 'open one', startedAt: '2026-11-22T02:00:00Z' }]
+  assert.equal(findSession(s, undefined), undefined)
+  assert.equal(findSession(s, 'something else'), undefined)
+})
+
+test('findSession: newest wins on a topic tie', () => {
+  const s = [
+    { '@id': 'a', topic: 'x', startedAt: '2026-11-20T00:00:00Z' },
+    { '@id': 'b', topic: 'x', startedAt: '2026-11-22T00:00:00Z' },
+  ]
+  assert.equal(findSession(s, 'x')['@id'], 'b')
+})
+
+test('nextSessionId: uses max suffix, so a gap never reuses an existing id', () => {
+  const ids = ['meta_session_2026_11_22_001', 'meta_session_2026_11_22_003', 'meta_session_2026_11_21_009', 'other']
+  assert.equal(nextSessionId(ids, '2026_11_22'), 'meta_session_2026_11_22_004')
+  assert.equal(nextSessionId([], '2026_11_22'), 'meta_session_2026_11_22_001')
+})

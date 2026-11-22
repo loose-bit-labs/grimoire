@@ -307,18 +307,25 @@ function slimSession(s) {
 
 // ── Start session ─────────────────────────────────────────────────────────────
 
+// Next free ID for today. Uses the highest existing suffix, not a count, so a
+// deleted session never makes the next one collide with (and overwrite) another.
+function nextSessionId(ids, dateStr) {
+  const todayPrefix = `meta_session_${dateStr}_`
+  const max = ids
+    .filter(id => id.startsWith(todayPrefix))
+    .map(id => parseInt(id.slice(todayPrefix.length), 10))
+    .filter(n => Number.isFinite(n))
+    .reduce((a, b) => Math.max(a, b), 0)
+  return `${todayPrefix}${String(max + 1).padStart(3, '0')}`
+}
+
 async function startSession(topic) {
   requireMode('local')
   const graph = await loadGraph()
   const now   = new Date().toISOString()
   const dateStr = now.slice(0, 10).replace(/-/g, '_')
 
-  // Count today's sessions for unique ID
-  const todayPrefix = `meta_session_${dateStr}`
-  const todayCount  = Object.keys(graph.entities)
-    .filter(id => id.startsWith(todayPrefix)).length + 1
-
-  const id     = `${todayPrefix}_${String(todayCount).padStart(3, '0')}`
+  const id     = nextSessionId(Object.keys(graph.entities), dateStr)
   const entity = {
     '@type':      'Session',
     '@id':        id,
@@ -340,93 +347,90 @@ async function startSession(topic) {
   return { id, startedAt: now }
 }
 
-// ── End session (grim save) ───────────────────────────────────────────────────
+// Resolve a session reference: exact @id first, then name, then topic
+// (case-insensitive). Newest wins on a name/topic tie. Returns undefined if none.
+function findSession(sessions, ref) {
+  if (!ref) return undefined
+  const byId = sessions.find(s => s['@id'] === ref)
+  if (byId) return byId
+  const want   = String(ref).trim().toLowerCase()
+  const newest = (a, b) => String(b.startedAt || '').localeCompare(String(a.startedAt || ''))
+  const match  = key => sessions.filter(s => String(s[key] || '').trim().toLowerCase() === want).sort(newest)[0]
+  return match('name') || match('topic')
+}
 
-async function saveSession({ topic, summary, learned = [], nextSteps = [], decisions = [] }) {
+// ── End session (grim save) ───────────────────────────────────────────────────
+//
+// Saves into the session named by `sessionId` (an @id, name or topic). Without
+// one, or if it doesn't resolve, a new session is created. It never adopts
+// "the most recent open session": that belongs to whichever conversation
+// opened it, possibly on another box, and adopting it overwrote that record.
+
+async function saveSession({ sessionId, topic, summary, learned = [], nextSteps = [], decisions = [] }) {
   if (isRemote && !isLocal) {
-    const res = await axios.post(`${config.host}/api/session/save`, { topic, summary, learned, nextSteps, decisions })
+    const res = await axios.post(`${config.host}/api/session/save`, { sessionId, topic, summary, learned, nextSteps, decisions })
     return res.data
   }
 
   requireMode('local')
-  const graph = await loadGraph()
-  const now   = new Date().toISOString()
+  let graph = await loadGraph()
+  const now = new Date().toISOString()
 
-  // Find open session
-  const sessions   = allEntitiesOfType('Session', graph)
-  const open = sessions
-    .filter(s => s.startedAt && !s.endedAt)
-    .sort((a, b) => b.startedAt > a.startedAt ? 1 : -1)[0]
+  let target = findSession(allEntitiesOfType('Session', graph), sessionId)
+  if (!target) {
+    const created = await startSession(topic || sessionId || 'Session')
+    graph  = await loadGraph()
+    target = allEntitiesOfType('Session', graph).find(s => s['@id'] === created.id)
+    if (!target) throw new Error(`session ${created.id} vanished after create`)
+  }
 
-  if (open) {
-    open.endedAt   = now
-    open.summary   = summary
-    open.decisions = decisions
-    open.learned   = learned
-    open.nextSteps = nextSteps
-    if (topic) open.topic = topic
-    saveEntity(open['@id'], open, graph)
+  target.endedAt   = now
+  target.summary   = summary
+  target.decisions = decisions
+  target.learned   = learned
+  target.nextSteps = nextSteps
+  if (topic) target.topic = topic
+  saveEntity(target['@id'], target, graph)
 
-    // Update CognitiveState with new affect + episode
-    const affect = assessAffect(open)
-    const state  = loadCognitiveState(graph)
-    if (state) {
-      state.affect = {
-        ...affect,
-        lastUpdated:    now,   // full ISO datetime for accurate decay calculation
-        sessionSummary: summary,
-      }
-      state.workingMemory = {
-        currentFocus: topic || open.topic || '',
-        nextSteps,
-      }
-      // Append episode (cap at 50, never evict high-salience)
-      const ep = {
-        date:     now.slice(0, 10),
-        summary,
-        salience: learned.length > 2 || decisions.length > 1 ? 'high' : 'medium',
-        tags:     ['session-end'],
-        affect:   { valence: affect.valence, label: affect.label },
-      }
-      state.episodes = [
-        ...(state.episodes || []).filter(e => e.salience === 'high').slice(-40),
-        ...(state.episodes || []).filter(e => e.salience !== 'high').slice(-9),
-        ep,
-      ].sort((a, b) => a.date > b.date ? 1 : -1)
-      state.metadata.dateModified = now.slice(0, 10)
-      saveEntity('meta_cognitive_state', state, graph)
+  // Update CognitiveState with new affect + episode
+  const affect = assessAffect(target)
+  const state  = loadCognitiveState(graph)
+  if (state) {
+    state.affect = {
+      ...affect,
+      lastUpdated:    now,   // full ISO datetime for accurate decay calculation
+      sessionSummary: summary,
     }
-
-    // Best-effort KB durability: commit + push any new/updated entities.
-    // Non-fatal — a failed push must never break grim save.
-    // Save/restore process.argv so the required module never sees our argv.
-    const _savedArgv = process.argv
-    try { const { cmdCommit } = require('./grim-librarian')
-      cmdCommit() } catch (_) { /* librarian failure is non-fatal */ }
-    finally { process.argv = _savedArgv }
-
-    return { ok: true, id: open['@id'], endedAt: now, affect }
+    state.workingMemory = {
+      currentFocus: topic || target.topic || '',
+      nextSteps,
+    }
+    // Append episode (cap at 50, never evict high-salience)
+    const ep = {
+      date:     now.slice(0, 10),
+      summary,
+      salience: learned.length > 2 || decisions.length > 1 ? 'high' : 'medium',
+      tags:     ['session-end'],
+      affect:   { valence: affect.valence, label: affect.label },
+    }
+    state.episodes = [
+      ...(state.episodes || []).filter(e => e.salience === 'high').slice(-40),
+      ...(state.episodes || []).filter(e => e.salience !== 'high').slice(-9),
+      ep,
+    ].sort((a, b) => a.date > b.date ? 1 : -1)
+    state.metadata.dateModified = now.slice(0, 10)
+    saveEntity('meta_cognitive_state', state, graph)
   }
 
-  // No open session — create a completed one
-  const result = await startSession(topic || 'Session')
-  const newGraph = await loadGraph()
-  const newSessions = allEntitiesOfType('Session', newGraph)
-  const fresh = newSessions.find(s => s['@id'] === result.id)
-  if (fresh) {
-    fresh.endedAt   = now
-    fresh.summary   = summary
-    fresh.decisions = decisions
-    fresh.learned   = learned
-    fresh.nextSteps = nextSteps
-    saveEntity(fresh['@id'], fresh, newGraph)
-  }
-  // Best-effort KB durability
-  const _savedArgv2 = process.argv
+  // Best-effort KB durability: commit + push any new/updated entities.
+  // Non-fatal — a failed push must never break grim save.
+  // Save/restore process.argv so the required module never sees our argv.
+  const _savedArgv = process.argv
   try { const { cmdCommit } = require('./grim-librarian')
     cmdCommit() } catch (_) { /* librarian failure is non-fatal */ }
-  finally { process.argv = _savedArgv2 }
-  return { ok: true, id: result.id, endedAt: now }
+  finally { process.argv = _savedArgv }
+
+  return { ok: true, id: target['@id'], endedAt: now, affect }
 }
 
 // ── Heartbeat ─────────────────────────────────────────────────────────────────
@@ -599,8 +603,8 @@ async function main() {
       const learned  = args.learned  ? String(args.learned).split(',').map(s => s.trim())  : []
       const next     = args.next     ? String(args.next).split(',').map(s => s.trim())     : []
       const decisions = args.decisions ? String(args.decisions).split(',').map(s => s.trim()) : []
-      if (!summary) { console.error('Usage: grim save --summary "..." [--learned "..." --next "..."]'); process.exit(1) }
-      const result = await saveSession({ topic: args.topic, summary, learned, nextSteps: next, decisions })
+      if (!summary) { console.error('Usage: grim save --summary "..." [--session <id|name>] [--learned "..." --next "..."]'); process.exit(1) }
+      const result = await saveSession({ sessionId: args.session, topic: args.topic, summary, learned, nextSteps: next, decisions })
       if (args.json) console.log(JSON.stringify(result, null, 2))
       else console.log(`  Saved. Session: ${result.id}`)
       break
@@ -650,7 +654,7 @@ async function main() {
   }
 }
 
-module.exports = { loadBriefing, startSession, saveSession, heartbeat, addNote, upsertGoal, decayAffect, labelAffect, AFFECT_BASELINE, AFFECT_DECAY_RATE, formatBriefing }
+module.exports = { loadBriefing, startSession, saveSession, findSession, nextSessionId, heartbeat, addNote, upsertGoal, decayAffect, labelAffect, AFFECT_BASELINE, AFFECT_DECAY_RATE, formatBriefing }
 
 if (require.main === module) {
   main().catch(e => { console.error(e.message); process.exit(1) })
