@@ -1,0 +1,11 @@
+[Unit]
+Description=grim outbox scanner — delivers queued messages every 5 minutes
+After=grimoire.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/mnt/eighty/userspace/vgvm/src/me/grimoire
+EnvironmentFile=/mnt/eighty/userspace/vgvm/src/me/grimoire/.env
+ExecStart=/usr/bin/node bin/grim-outbox-scan.js
+StandardOutput=journal
+StandardError=journal

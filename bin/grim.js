@@ -21,6 +21,8 @@ const COMMANDS = {
   'rest':      { script: 'grim-rest.js',     desc: 'Run dream analysis                (Long Rest)'     },
   'load':      { script: 'grim-session.js',  desc: 'Load save — begin a session       (SAVESTATE)'     },
   'save':      { script: 'grim-session.js',  desc: 'Write save — end a session        (SAVESTATE)'     },
+  'outbox':      { script: 'grim-outbox.js',     desc: 'Paced output delivery (FR-1)            (The Postman)'     },
+  'outbox-scan': { script: 'grim-outbox-scan.js',desc: 'Scan and deliver outbox messages        (The Messenger)'   },
   'timers':      { script: 'grim-timers.js',     desc: 'Agent-set timer store (FR-3)            (The Clerk)'       },
   'timer-scan':  { script: 'grim-timer-scan.js', desc: 'Scan and fire due timers                (The Watcher)'     },
   'tome':      { script: 'grim-tome.js',     desc: 'Memory ops: recall/remember/relate (The Tome)'     },
