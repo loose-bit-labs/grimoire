@@ -34,7 +34,8 @@ const { writeEntity }   = require('../lib/entities')
 const { search }        = require('./grim-oracle')
 const { update }        = require('./grim-tome')
 const { config, isLocal, resolveGoogleCseKeys } = require('../lib/env')
-const rq = require('../lib/research-queue')
+const rq     = require('../lib/research-queue')
+const fb     = require('../lib/feedback')
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
 
@@ -966,7 +967,9 @@ function runQueueCli(args) {
         const detail = e.status === 'failed'   ? ` — ${e.error}`
           : e.status === 'researched' ? ` — ${e.result?.digest?.slice(0, 80) || e.result?.entityId || ''}`
           : e.startedAt ? ' — in progress' : ''
-        console.log(`${e.status.padEnd(10)} ${e.id}  ${e.submittedAt}  ${e.drop}${detail}`)
+        const fb = e.feedbackCount || { thumbsup: 0, thumbsdown: 0, followup: 0, ignore: 0 }
+        const fbStr = `${fb.thumbsup > 0 ? `👍${fb.thumbsup} ` : ''}${fb.thumbsdown > 0 ? `👎${fb.thumbsdown} ` : ''}${fb.followup > 0 ? `🔄${fb.followup} ` : ''}${fb.ignore > 0 ? `❌${fb.ignore}` : ''}`.trim()
+        console.log(`${e.status.padEnd(10)} ${e.id}  ${e.submittedAt}  ${e.drop}${detail}${fbStr ? `  ${fbStr}` : ''}`)
       }
     } else if (sub === 'drain') {
       if (args.batch) {
@@ -981,6 +984,31 @@ function runQueueCli(args) {
           .then(n => console.log(`drained ${n} entr${n === 1 ? 'y' : 'ies'}`))
           .catch(e => { console.error(`grim research queue drain: ${e.message}`); process.exit(1) })
       }
+    } else if (sub === 'feedback') {
+      const entryId = args._[2]
+      const reaction = args._[3]
+      if (!entryId || !reaction) {
+        console.error('Usage: grim research queue feedback <entry_id> <thumbsup|thumbsdown|followup|ignore> [--comment <text>]')
+        process.exit(1)
+      }
+      if (!fb.REACTIONS.has(reaction)) {
+        console.error(`grim research queue feedback: unknown reaction "${reaction}" (thumbsup|thumbsdown|followup|ignore)`)
+        process.exit(1)
+      }
+      // Verify entryId exists in research queue
+      const queueEntries = rq.list(root)
+      if (!queueEntries.find(e => e.id === entryId)) {
+        console.error(`grim research queue feedback: no queue entry ${entryId}`)
+        process.exit(1)
+      }
+      const comment = args.comment || null
+      fb.add(root, { entryId, reaction, comment }).then(({ id, duplicate }) => {
+        if (duplicate) {
+          console.log(`duplicate — feedback for ${entryId} already recorded (${reaction})`)
+        } else {
+          console.log(`feedback recorded ${id} — ${reaction} on ${entryId}`)
+        }
+      }).catch(e => { console.error(`grim research queue feedback: ${e.message}`); process.exit(1) })
     } else {
       console.error('Usage: grim research queue <submit <url> [--reply-target <json>]\n' +
         '                  | list [--status pending|researched|failed]\n' +
