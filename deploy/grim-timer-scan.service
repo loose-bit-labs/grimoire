@@ -1,0 +1,11 @@
+[Unit]
+Description=grim timer scanner — fires agent-set timers every 5 minutes
+After=grimoire.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/mnt/eighty/userspace/vgvm/src/me/grimoire
+EnvironmentFile=/mnt/eighty/userspace/vgvm/src/me/grimoire/.env
+ExecStart=/usr/bin/node bin/grim-timer-scan.js
+StandardOutput=journal
+StandardError=journal
