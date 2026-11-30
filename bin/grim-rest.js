@@ -57,6 +57,119 @@ Return a JSON object with:
 }`
 }
 
+// ── Curation pass (FR-4, phase 106) ────────────────────────────────────────
+//
+// Deterministic scan of the KB for stale, orphaned, and redundant entities.
+// Produces a structured report: flagged entities, merge suggestions,
+// orphan count, decay scores. Nothing is deleted — flagged entities are
+// presented for human review.
+
+function findOrphans(graph) {
+	const connected = new Set()
+	for (const edge of graph.edges) { connected.add(edge.from); connected.add(edge.to) }
+	return Object.entries(graph.entities)
+		.filter(([id]) => !connected.has(id))
+		.map(([id, e]) => ({ id, name: e.name, type: e['@type'], tags: e.tags || [] }))
+}
+
+function findStale(graph) {
+	const now = Date.now()
+	// Build set of referenced entity IDs
+	const referenced = new Set()
+	for (const edge of graph.edges) { referenced.add(edge.from); referenced.add(edge.to) }
+
+	return Object.entries(graph.entities)
+		.filter(([, e]) => e['@type'] !== 'Dream') // skip meta/dream entities
+		.map(([id, e]) => {
+			const isOrphan = !referenced.has(id)
+			const neverVerified = !e.metadata?.lastVerified
+			// Age from lastVerified (if set) or dateCreated, else unknown
+			let ageDays = 0
+			if (e.metadata?.lastVerified) {
+				ageDays = Math.floor((now - Date.parse(e.metadata.lastVerified)) / (24 * 60 * 60 * 1000))
+			} else if (e.metadata?.dateCreated) {
+				ageDays = Math.floor((now - Date.parse(e.metadata.dateCreated)) / (24 * 60 * 60 * 1000))
+			}
+			// Decay score: orphans + unverified decay fastest
+			let decay = 0
+			if (isOrphan && neverVerified) decay = 1.0
+			else if (isOrphan) decay = 0.7
+			else if (neverVerified && ageDays > 30) decay = 0.5
+			else if (ageDays > 90) decay = 0.3
+			return {
+				id, name: e.name, type: e['@type'],
+				ageDays, decay: +decay.toFixed(2),
+				reasons: [
+					isOrphan && 'orphaned',
+					neverVerified && 'unverified',
+					ageDays > 90 && 'old',
+				].filter(Boolean),
+			}
+		})
+		.filter(e => e.decay > 0) // flag anything with a decay score
+		.sort((a, b) => b.decay - a.decay)
+}
+
+function findSimilarPairs(graph) {
+	const entities = Object.entries(graph.entities).filter(([, e]) => e['@type'] !== 'Dream')
+	const pairs = []
+
+	// Group by first word of name (very coarse)
+	const byFirstWord = new Map()
+	for (const [id, e] of entities) {
+		const first = (e.name || '').split(/\s/)[0]?.toLowerCase()
+		if (!first) continue
+		const bucket = byFirstWord.get(first) || []
+		bucket.push({ id, name: e.name, type: e['@type'], tags: e.tags || [] })
+		byFirstWord.set(first, bucket)
+	}
+
+	// Within each bucket, check for overlaps
+	for (const [, bucket] of byFirstWord) {
+		if (bucket.length < 2) continue
+		for (let i = 0; i < bucket.length; i++) {
+			for (let j = i + 1; j < bucket.length; j++) {
+				const a = bucket[i], b = bucket[j]
+				// Count shared tags
+				const sharedTags = a.tags.filter(t => b.tags.includes(t)).length
+				// Normalize names for substring check
+				const na = a.name.toLowerCase().replace(/[^a-z0-9]/g, '')
+				const nb = b.name.toLowerCase().replace(/[^a-z0-9]/g, '')
+				const isSub = na.includes(nb) || nb.includes(na)
+				if (sharedTags >= 5 || (isSub && Math.max(a.name.length, b.name.length) > 20)) {
+					pairs.push({
+						aId: a.id, aName: a.name,
+						bId: b.id, bName: b.name,
+						sharedTags, isSub,
+						reason: isSub ? 'substring' : 'shared_tags',
+					})
+				}
+			}
+		}
+	}
+	return pairs
+}
+
+async function curate() {
+	const graph = await loadGraph()
+	const orphans = findOrphans(graph)
+	const stale = findStale(graph)
+	const similar = findSimilarPairs(graph)
+
+	return {
+		summary: {
+			entities: Object.keys(graph.entities).length,
+			edges: graph.edges.length,
+			orphans: orphans.length,
+			stale: stale.length,
+			mergeSuggestions: similar.length,
+		},
+		orphans,
+		stale,
+		mergeSuggestions: similar,
+	}
+}
+
 // ── Core ──────────────────────────────────────────────────────────────────────
 
 async function longRest({ dryRun = false } = {}) {
@@ -156,10 +269,45 @@ async function longRest({ dryRun = false } = {}) {
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
 async function main() {
-  const args = minimist(process.argv.slice(3), {
-    boolean: ['json', 'dry-run'],
-    alias:   { j: 'json', n: 'dry-run' },
+  // grim.js dispatches as: script rest --curate (argv[2]='rest')
+  // Direct invocation: script --curate (argv[2]='--curate')
+  let argv = process.argv.slice(2)
+  if (argv[0] === 'rest') argv = argv.slice(1)
+  const args = minimist(argv, {
+    boolean: ['json', 'dry-run', 'curate'],
+    alias:   { j: 'json', n: 'dry-run', c: 'curate' },
   })
+
+  // --curate runs only the curation pass, no LLM call needed
+  if (args.curate) {
+    const report = await curate()
+    if (args.json) {
+      console.log(JSON.stringify(report, null, 2))
+      return
+    }
+    console.log(`\n  ░ Curation Report\n`)
+    console.log(`  Entities: ${report.summary.entities}`)
+    console.log(`  Edges: ${report.summary.edges}`)
+    console.log(`  Orphans: ${report.summary.orphans}`)
+    console.log(`  Stale (decay > 0.1): ${report.summary.stale}`)
+    console.log(`  Merge suggestions: ${report.summary.mergeSuggestions}`)
+    if (report.stale.length > 0) {
+      console.log(`\n  Stale entities:`)
+      for (const s of report.stale) {
+        console.log(`    ${s.decay.toFixed(2)}  ${s.name} — ${s.reasons.join(', ')}`)
+      }
+    }
+    if (report.mergeSuggestions.length > 0) {
+      console.log(`\n  Merge suggestions:`)
+      for (const m of report.mergeSuggestions) {
+        console.log(`    [${m.reason}] "${m.aName}" ↔ "${m.bName}"`)
+      }
+    }
+    if (report.summary.orphans === 0 && report.summary.stale === 0 && report.summary.mergeSuggestions === 0) {
+      console.log(`\n  ✨ Graph is healthy — nothing to curate.`)
+    }
+    return
+  }
 
   const result = await longRest({ dryRun: args['dry-run'] })
 
@@ -192,6 +340,8 @@ async function main() {
   }
 }
 
-main().catch(e => { console.error(e.message); process.exit(1) })
+if (require.main === module) {
+  main().catch(e => { console.error(e.message); process.exit(1) })
+}
 
-module.exports = { longRest }
+module.exports = { longRest, curate }
