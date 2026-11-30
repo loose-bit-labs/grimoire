@@ -1,0 +1,13 @@
+[Unit]
+Description=grim research queue drain — process pending dive entries
+After=network.target grimoire.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.grimoire
+ExecStart=%h/.grimoire/bin/node bin/grim-research.js queue drain
+StandardOutput=append:%h/data/logs/grimoire/grim-research-drain.log
+StandardError=append:%h/data/logs/grimoire/grim-research-drain.log
+
+[Install]
+WantedBy=default.target

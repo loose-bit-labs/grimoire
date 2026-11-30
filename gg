@@ -1,0 +1,51 @@
+Working on creating a mechanism my (local) coding agents can post and work on tasks and these are on the table... what do you think?
+
+grim-bounty-board — native build on what you have, or adapter over an external tracker?
+
+1. Native (grim-bounty-board on KB/roadmap)                
+2. Private GitHub issues + thin grim adapter             
+3. Stand up local Forgejo + grim adapter                  
+
+1. Native (grim-bounty-board on KB/roadmap)                
+ ┌───────────────────────────────────────────────────────┐
+ │ grim bounty list        # open bounties, by priority  │
+ │ grim bounty claim <id>   # atomic claim (server-side) │
+ │ grim bounty submit <id>  # -> needs-review            │
+ │ grim bounty review <id>  # peer/hierophant verdict    │
+ │                                                       │
+ │ store: KB (already a graph)                           │
+ │ server: grim-server :3663 (claim = atomic write)      │
+ │ transport: grim CLI + SSE doorbell (news pattern)     │
+ │ - local-first, reuses roadmap+mm+KB                   │
+ │ - no new service/SPOF, no cloud                       │
+ │ - we build the claim/priority logic (~1 phase)        │
+ └───────────────────────────────────────────────────────┘
+
+2. Private GitHub issues + thin grim adapter             
+ ┌───────────────────────────────────────────────────────┐
+ │ grim bounty  ->  gh issue list/edit (labels=priority, │
+ │                  assignee=claim, project=board)       │
+ │                                                       │
+ │ store: github.com (cloud)                             │
+ │ - zero board code, familiar UI, robust API            │
+ │ - real projects/kanban for free                       │
+ │ - NOT local-first (core-value conflict)               │
+ │ - gh token currently invalid (needs refresh)          │
+ │ - duplicates grim roadmap + .mm                       │
+ │ - external dep in the hot path                        │
+ └───────────────────────────────────────────────────────┘
+
+3. Stand up local Forgejo + grim adapter                  
+ ┌───────────────────────────────────────────────────────┐
+ │ Forgejo on aid:3000ish  +  grim bounty -> forgejo API │
+ │                                                       │
+ │ store: local Forgejo (sqlite/pg)                      │
+ │ - local-first, real web UI + issues API               │
+ │ - git hosting bonus                                   │
+ │ - NEW service/daemon/DB to run + maintain (SPOF)      │
+ │ - mesh-lite ruling is allergic to new daemons         │
+ │ - still duplicates grim roadmap + .mm                 │
+ │ - heaviest option                                     │
+ └───────────────────────────────────────────────────────┘
+                                  
+

@@ -41,6 +41,14 @@
         },
         {
           "targets": [
+            "nod:18081"
+          ],
+          "labels": {
+            "box": "nod"
+          }
+        },
+        {
+          "targets": [
             "plink:18081"
           ],
           "labels": {

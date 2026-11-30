@@ -54,6 +54,7 @@ const bounty  = require('../lib/bounty')
 const rig = require('../bin/grim-rig')
 const http = require('node:http')
 const { semanticSearch, indexReady } = require('../lib/vectors')
+const commons  = require('../lib/commons')
 
 requireMode('local')
 
@@ -701,6 +702,77 @@ app.post('/api/bounty/:id/register', async (req, res) => {
     return { board, result: null }
   })
   res.json({ ok: true })
+})
+
+// ── The Commons — presence registry + message channel ───────────────────────
+
+const CROOT = () => config.root
+
+// Start persistence loop when server boots
+commons.startPersist(CROOT())
+
+// POST /api/presence — register or heartbeat
+app.post('/api/presence', (req, res) => {
+  const { session_id, identity, host, ttl, heartbeat } = req.body || {}
+  if (heartbeat) {
+    const ok = commons.heartbeat(session_id)
+    return res.json({ ok, session_id })
+  }
+  // register
+  commons.register(session_id, identity || {}, host)
+  res.json({ ok: true, session_id })
+})
+
+// GET /api/presence — snapshot of who's here
+app.get('/api/presence', (req, res) => {
+  res.json({ presence: commons.snapshot() })
+})
+
+// GET /api/presence/stream — SSE presence events
+app.get('/api/presence/stream', (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
+  res.write(':keepalive\n\n')
+  const cleanup = commons.addSSEClient(res)
+  req.on('close', () => { cleanup() })
+})
+
+// POST /api/commons — send a message
+app.post('/api/commons', (req, res) => {
+  const { from, body, to, room } = req.body || {}
+  if (!body) return res.status(400).json({ error: 'body required' })
+  if (!from) return res.status(400).json({ error: 'from required' })
+  const msg = commons.postMessage(from, body, to, room || 'tavern')
+  res.json({ message: msg })
+})
+
+// GET /api/commons — historical messages (catch-up)
+app.get('/api/commons', (req, res) => {
+  const msgs = commons.getHistory(req.query.room, req.query.since, Number(req.query.limit || 50))
+  res.json({ messages: msgs })
+})
+
+// GET /api/commons/stream — SSE message stream
+app.get('/api/commons/stream', (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
+  res.write(':keepalive\n\n')
+  const cleanup = commons.addSSEClient(res)
+  req.on('close', () => { cleanup() })
+})
+
+// GET /api/commons/doorbell — check for unread addressed messages
+app.get('/api/commons/doorbell', (req, res) => {
+  const { session_id } = req.query
+  if (!session_id) return res.status(400).json({ error: 'session_id required' })
+  const msgs = commons.getDoorbell(session_id)
+  res.json({ doorbell: msgs, count: msgs.length })
+})
+
+// DELETE /api/commons/doorbell — clear unread messages (acknowledge)
+app.delete('/api/commons/doorbell', (req, res) => {
+  const { session_id } = req.body || req.query
+  if (!session_id) return res.status(400).json({ error: 'session_id required' })
+  const msgs = commons.clearDoorbell(session_id)
+  res.json({ cleared: msgs.length })
 })
 
 // ── MCP (Streamable HTTP transport) ──────────────────────────────────────────

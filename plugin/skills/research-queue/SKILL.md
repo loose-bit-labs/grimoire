@@ -1,7 +1,7 @@
 ---
 name: research-queue
-description: Durable research-dive queue (phase 84). Submit a URL to be researched off-process — it survives restarts and crashes, runs with no wall-clock cap, and always lands terminal (researched/failed). Use when a dive must not block this session or must outlive it.
-argument-hint: "submit <url> [--reply-target <json>]" | "list [--status <pending|researched|failed>]" | "drain [--once]"
+description: Durable research-dive queue (phase 84 + phase 105 feedback). Submit a URL to be researched off-process — it survives restarts and crashes, runs with no wall-clock cap, and always lands terminal (researched/failed). Rate results with 👍👎🔄❌ feedback that drives adaptive prioritization. Use when a dive must not block this session or must outlive it.
+argument-hint: "submit <url> [--reply-target <json>]" | "list [--status <pending|researched|failed>]" | "queue feedback <entryId> <reaction>" | "drain [--once]" | "drain --batch [--batch-max N] [--batch-window N]"
 allowed-tools: [Bash]
 ---
 
@@ -14,8 +14,10 @@ front-ends only submit and get a terminal outcome back.
 ## Arguments
 
 - `"submit <url> [--reply-target <json>]"` — enqueue a drop
-- `"list [--status <pending|researched|failed>]"` — inspect the queue
-- `"drain [--once]"` — run the serial worker
+- `"list [--status <pending|researched|failed>]"` — inspect the queue (shows 👍👎🔄❌ feedback counts per entry)
+- `"queue feedback <entryId> <thumbsup|thumbsdown|followup|ignore> [--comment <text>]"` — rate a research result (FR-5, phase 105)
+- `"drain [--once]"` — run the serial worker on one entry
+- `"drain --batch [--batch-max N] [--batch-window N]"` — batch drain: process multiple pending entries (up to N, default 5) submitted within the window (default 120s) in one pass
 
 ## Instructions
 
@@ -36,10 +38,20 @@ front-ends only submit and get a terminal outcome back.
    processes exactly one entry. It runs the real pipeline (model + network): expect minutes
    per entry, not seconds.
 
+3a. `drain --batch` claims up to `--batch-max` (default 5) pending entries submitted within
+   `--batch-window` (default 120s) of the oldest entry, then runs one combined research pass.
+   All entries end terminal (researched or failed). Each URL gets its own KB entity, but the
+   judge prompt includes all acquired text for cross-reference. This saves tokens and gives
+   better synthesis when URLs are related. The batch window prevents spanning submissions
+   hours apart — if the oldest entry is older than the window, no batch is formed (single-entry
+   `drain` can still pick it up).
+
 4. Every entry ends **terminal** — `researched` (carries `result.{digest, entityId, …}`) or
    `failed` (carries `error`). Nothing is ever left in limbo after a drain completes. A crash
    mid-dive leaves the entry re-claimable (at-least-once) — the next drain re-researches it;
    the dedup makes that harmless.
+
+5. `queue feedback` — rate a research result: `grim research queue feedback <entryId> <thumbsup|thumbsdown|followup|ignore> [--comment <text>]`. Feedback is stored in a separate durable store (`<GRIMOIRE_ROOT>/feedback/entries.json`) with the same atomic temp+rename + single-writer discipline. The `list` output now shows per-entry emoji counts (👍👎🔄❌). **Idempotent**: same reaction+entryId returns the original — no duplicate feedback possible. Feedback drives the research-queue's adaptive behavior (thumbsdown → lower priority, followup → re-queue).
 
 ## Rules
 
