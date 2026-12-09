@@ -25,7 +25,7 @@
  *   QWEN_PORT            port for the bare host              (default 11311)
  *   QWEN_ENDPOINT        lbl-config endpoints/use key        (default 'coding')
  *   QWEN_MODEL           override the resolved model id
- *   QWEN_CTX_TOKENS      local model context window          (default 180081)
+ *   QWEN_CTX_TOKENS      local model context window          (default: server's n_ctx via /props, else 180081)
  *   QWEN_SETTINGS        path to qwen settings.json
  *   QWEN_STUB            image replacement text (strip filter)
  *   QWEN_FILTERS         comma-separated filter pipeline     (default 'strip')
@@ -384,7 +384,8 @@ class QwenSovereign {
     this.modelName = env.QWEN_MODEL || null
 
     // Context window
-    this.ctxTokens = env.QWEN_CTX_TOKENS || '180081'
+    this.ctxExplicit = !!env.QWEN_CTX_TOKENS
+    this.ctxTokens = env.QWEN_CTX_TOKENS || '180081'   // refined from the server's real n_ctx in detectCtx()
 
     // Settings path
     this.settingsPath = env.QWEN_SETTINGS
@@ -463,7 +464,7 @@ Environment (all optional):
   QWEN_PORT            port for the bare host                (default 11311)
   QWEN_ENDPOINT        lbl-config endpoints/use key          (default 'coding')
   QWEN_MODEL           override the resolved model id
-  QWEN_CTX_TOKENS      local model context window            (default 180081)
+  QWEN_CTX_TOKENS      local model context window            (default: server's n_ctx via /props, else 180081)
   QWEN_SETTINGS        path to qwen settings.json
   QWEN_STUB            image replacement text (strip filter)
   QWEN_FILTERS         comma-separated filter pipeline       (default 'strip')
@@ -501,6 +502,9 @@ All other args pass through to qwen.`
       },
       model: {
         maxTokens: Number(this.ctxTokens) || 180081,
+        // What qwen budgets/compacts against. Without it qwen guesses from the model name
+        // (Qwen → 1M) and never compacts before the real window overflows.
+        generationConfig: { contextWindowSize: Number(this.ctxTokens) || 180081 },
       },
       // qwen-code defers MCP/web tools behind a tool_search step (threshold 0 = never
       // preload). Local quants fumble that two-step dance ("bridge refused" loops), so
@@ -513,6 +517,15 @@ All other args pass through to qwen.`
   writeSettings() {
     fs.mkdirSync(path.dirname(this.settingsPath), { recursive: true })
     fs.writeFileSync(this.settingsPath, JSON.stringify(this.settingsJson(), null, 2))
+  }
+
+  // Ask llama-server what it really loaded (/props n_ctx, per slot). QWEN_CTX_TOKENS wins if set.
+  async detectCtx() {
+    if (this.ctxExplicit) return
+    try {
+      const n = (await httpGetJson(`${this.upstream}/props`))?.default_generation_settings?.n_ctx
+      if (Number.isFinite(n) && n >= 4096) this.ctxTokens = String(n)
+    } catch { /* not llama-server, or unreachable — keep the default */ }
   }
 
   async resolveModel() {
@@ -544,11 +557,12 @@ All other args pass through to qwen.`
     }
 
     const model = await this.resolveModel()
+    await this.detectCtx()
     this.writeSettings()
 
     console.log(this.banner(this.host))
     console.log(`   sovereign → ${this.upstream}`)
-    console.log(`   model: ${model}`)
+    console.log(`   model: ${model}  (context ${this.ctxTokens} tokens)`)
 
     // Start proxy on ephemeral port
     this.proxy = new QwenProxy({
@@ -594,7 +608,7 @@ All other args pass through to qwen.`
       QWEN_CODE_SUPPRESS_YOLO_WARNING: '1',
     }
 
-    const child = spawn('node', [
+    const child = spawn(process.execPath, [
       needQwenCli(),
       '--auth-type', 'openai',
       '--openai-base-url', `http://127.0.0.1:${this.proxyPort}/v1`,
