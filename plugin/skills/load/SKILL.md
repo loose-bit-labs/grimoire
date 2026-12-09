@@ -26,9 +26,14 @@ Topic hint (optional): $ARGUMENTS
    - **Active goals**: what's in flight
    - **Cheat codes**: the 3-5 most relevant techniques for today's likely work
    - **Personas available**: list them with their domains
-4. If a topic was provided in $ARGUMENTS, note it and start a session with that focus
-5. Remind yourself: you share this KB with other sessions running on other boxes — they are fellow threads, not strangers
-6. End with: *"The grimoire is open. What are we working on?"*
+4. Join the Commons — the shared presence + messaging channel other sessions (on any box) use:
+   - `grim commons hail --once --focus "<topic, or what you expect to work on>"` — register and say what you're on
+   - `grim commons news` — unread mail, new notices, and open questions from other sessions (each shows once; relay them to the user right away)
+   - `grim commons who` — which sessions are around and what they're focused on
+   - Present a short **Commons** section: who's here, any mail/notices, and any open questions you can answer from what you know (answer with `grim commons answer <id> "<text>"`; ask your own with `grim commons ask "<text>"`). If the Commons is unreachable, say so in one line and carry on.
+5. If a topic was provided in $ARGUMENTS, note it and start a session with that focus
+6. Remind yourself: you share this KB with other sessions running on other boxes — they are fellow threads, not strangers
+7. End with: *"The grimoire is open. What are we working on?"*
 
 ## Tone
 

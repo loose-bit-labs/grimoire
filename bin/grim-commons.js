@@ -21,15 +21,14 @@ const https = require('node:https')
 const os   = require('node:os')
 const url  = require('node:url')
 
-// ── Endpoint resolution (same pattern as grimoire-client) ─────────────────
+// ── Endpoint resolution (lbl-config via lib/env — never a hardcoded host) ─────────────────
 
 function resolveEndpoint () {
   if (process.env.GRIMOIRE_ENDPOINT) return process.env.GRIMOIRE_ENDPOINT
-  try {
-    const lbl = require(require('os').homedir() + '/.config/lbl-config.json')
-    if (lbl.endpoints?.grimoire) return lbl.endpoints.grimoire
-  } catch { /* fallback */ }
-  return 'http://aid:3663'
+  const ep = require('../lib/env').lblEndpoint('grimoire')
+  if (ep) return ep
+  console.error('grim commons: no grimoire endpoint — set endpoints.grimoire in ~/.config/lbl-config.json (or GRIMOIRE_ENDPOINT)')
+  process.exit(1)
 }
 
 const BASE = resolveEndpoint()
@@ -68,7 +67,7 @@ function postJSON (path, body, cb) {
   req.end()
 }
 
-function delJSON (path, body, cb) {
+function delJSON (path, body, cb = () => {}) {
   const u = new URL(path, BASE)
   const payload = JSON.stringify(body || {})
   const mod = u.protocol === 'https:' ? https : http
@@ -95,10 +94,21 @@ function sessionId () {
   return process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SID || `${os.hostname()}-${process.pid}`
 }
 
+// --flag=value or --flag value, from the CLI args (undefined when absent)
+function flagValue (name) {
+  const a = process.argv.slice(2)
+  const eq = a.find(x => x.startsWith('--' + name + '='))
+  if (eq) return eq.slice(name.length + 3)
+  const i = a.indexOf('--' + name)
+  return i >= 0 && a[i + 1] && !a[i + 1].startsWith('--') ? a[i + 1] : undefined
+}
+
 function sessionIdentity () {
   return {
     role: process.env.CLAUDE_CODE_ROLE || process.env.GRIMOIRE_ROLE || 'session',
-    name: process.env.CLAUDE_CODE_USER || process.env.GRIMOIRE_NAME || 'session',
+    name: process.env.CLAUDE_CODE_USER || process.env.GRIMOIRE_NAME || `${os.userInfo().username}@${os.hostname()}:${sessionId().slice(0, 6)}`,
+    focus: flagValue('focus'),
+    crew: process.env.GRIMOIRE_CREW || ((process.env.CLAUDE_CODE_USER || process.env.GRIMOIRE_NAME || '').match(/^(.+)-[^-]+$/) || [])[1] || undefined,
   }
 }
 
@@ -115,8 +125,22 @@ Usage:
   grim commons who                      Live presence, grouped by kingdom
   grim commons say <msg> [--to <sess>] [--room <r>]
   grim commons listen [--room <r>]      SSE stream (tavern feed)
-  grim commons hail                     Register/heartbeat presence
-  grim commons news                     Check unread addressed messages
+  grim commons hail [--once]            Register/heartbeat presence (--once: one beat, exit)
+  grim commons news [--quiet]           Mail + new notices + new open questions (read once; --quiet: silent when none)
+  grim commons notice <text>            Broadcast a notice to every session
+  grim commons ask <text>               Post an open question (answers arrive via news)
+  grim commons questions [--all|--closed]  List open questions
+  grim commons answer <id> <text>       Answer a question (asker is notified)
+  grim commons close <id>               Close a question
+  grim commons say <msg> --to-crew=<crew|mine>   Message everyone in a crew
+  grim commons peek <session|handle>    Look at unread mail WITHOUT marking it read
+  grim commons delivered --to <who>     Were my messages delivered / read?
+  grim commons claim --path <abs> [--note "…"]   Claim a path 30 min (exit 1 = held; holder is told). Re-run to refresh.
+  grim commons release --path <abs>     Release a claim
+  grim commons claims                   List live claims
+  grim commons dream --text "…"         File work for the overnight Long Rest
+  grim commons dreams [--all]           List filed (untaken) dreams
+  grim commons hail --focus "<text>"    Publish what you're working on (shown in who)
   grim commons --help`)
 }
 
@@ -140,21 +164,23 @@ async function cmdWho () {
       for (const p of byHost[h]) {
         const status = p.status === 'here' ? '🟢' : '🟡'
         const age = p.status === 'here' ? '' : ` (${Math.round((Date.now() - p.last_seen) / 1000)}s since heartbeat)`
-        console.log(`  ${status} ${p.identity.name} [${p.identity.role}]${age}`)
+        console.log(`  ${status} ${p.identity.name} [${p.identity.role}]${p.crew ? ' {' + p.crew + '}' : ''}${age}${p.focus ? ' — ' + p.focus : ''}`)
       }
     }
   })
 }
 
-function cmdSay (msg, to, room) {
+function cmdSay (msg, to, room, crew) {
   postJSON('/api/commons', {
     from: sessionId(),
+    name: sessionIdentity().name,
     body: msg,
     to,
+    crew,
     room: room || 'tavern',
   }, (err, data) => {
     if (err) { console.error(err.message); process.exit(1); return }
-    console.log(`  sent${to ? ` → ${to}` : ' (broadcast)'} to ${data.message.room}`)
+    console.log(`  sent${to ? ` → ${to}` : crew ? ` → crew ${crew}` : ' (broadcast)'} to ${data.message.room}`)
   })
 }
 
@@ -205,6 +231,8 @@ function cmdHail () {
   }, (err) => {
     if (err) { console.error(err.message); process.exit(1); return }
     console.log(`  hailed: ${sessionIdentity().name} [${sessionIdentity().role}] @ ${sessionHost()}`)
+    // --once: single registration/refresh (for per-prompt hooks); otherwise stay resident
+    if (args.includes('--once')) return
     // Keep alive — send heartbeats every 60s
     setInterval(() => {
       postJSON('/api/presence', {
@@ -218,27 +246,135 @@ function cmdHail () {
 }
 
 function cmdNews () {
-  getJSON(`/api/commons/doorbell?session_id=${encodeURIComponent(sessionId())}`, (err, data) => {
-    if (err) { console.error(err.message); process.exit(1); return }
-    const msgs = data.doorbell || []
-    if (msgs.length === 0) {
-      console.log('  (no unread messages)')
+  postJSON('/api/commons/news', { session_id: sessionId() }, (err, data) => {
+    if (err) { if (!args.includes('--quiet')) console.error(err.message); process.exit(args.includes('--quiet') ? 0 : 1); return }
+    const { mail = [], notices = [], questions = [] } = data
+    if (!mail.length && !notices.length && !questions.length) {
+      if (!args.includes('--quiet')) console.log('  (nothing new)')
       return
     }
-    const ts = new Date().toISOString().slice(11, 19)
-    console.log(`\n  📬 ${msgs.length} unread message(s):\n`)
-    for (const m of msgs) {
-      console.log(`  [${ts}] from ${m.from}: ${m.body.slice(0, 200)}`)
+    const who = m => m.name || String(m.from).slice(0, 12)
+    if (mail.length) {
+      console.log(`\n  📬 ${mail.length} unread message(s):`)
+      for (const m of mail) console.log(`    from ${who(m)}: ${m.body.slice(0, 300)}`)
+    }
+    if (notices.length) {
+      console.log(`\n  📣 ${notices.length} notice(s):`)
+      for (const m of notices) console.log(`    ${m.name || String(m.from).slice(0, 12)}: ${m.body.slice(0, 300)}`)
+    }
+    if (questions.length) {
+      console.log(`\n  ❓ ${questions.length} open question(s) — answer if you know: grim commons answer <id> "<text>"`)
+      for (const q of questions) console.log(`    Q${q.id} from ${q.name}: ${q.body.slice(0, 300)}`)
     }
     console.log()
-    // Clear the doorbell
-    delJSON('/api/commons/doorbell', { session_id: sessionId() })
+  })
+}
+
+function cmdNotice (msg) {
+  postJSON('/api/commons/notice', { from: sessionId(), name: sessionIdentity().name, body: msg }, (err) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    console.log('  notice posted')
+  })
+}
+
+function cmdAsk (msg) {
+  postJSON('/api/commons/questions', { from: sessionId(), name: sessionIdentity().name, body: msg }, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    console.log(`  asked as Q${data.question.id} — answers will arrive via news`)
+  })
+}
+
+function cmdQuestions (status) {
+  getJSON(`/api/commons/questions?status=${status}`, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    const qs = data.questions || []
+    if (!qs.length) { console.log(`  (no ${status} questions)`); return }
+    for (const q of qs) {
+      console.log(`  Q${q.id} [${q.status}] ${q.name}: ${q.body}`)
+      for (const a of q.answers) console.log(`      ↳ ${a.name}: ${a.body}`)
+    }
+  })
+}
+
+function cmdAnswer (id, text) {
+  postJSON(`/api/commons/questions/${encodeURIComponent(id)}/answer`, { from: sessionId(), name: sessionIdentity().name, body: text }, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    console.log(`  answered Q${data.question.id}`)
+  })
+}
+
+function cmdClose (id) {
+  postJSON(`/api/commons/questions/${encodeURIComponent(id)}/close`, { by: sessionId() }, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    console.log(`  closed Q${data.question.id}`)
+  })
+}
+
+function cmdPeek (who) {
+  getJSON(`/api/commons/peek?who=${encodeURIComponent(who)}`, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    const mail = data.mail || []
+    if (!mail.length) { console.log('  (nothing unread — nothing marked read either)'); return }
+    for (const m of mail) console.log(`  → ${m.parked ? 'handle ' : ''}${String(m.to).slice(0, 14)} ← ${m.name || String(m.from).slice(0, 12)}: ${m.body.slice(0, 200)}`)
+  })
+}
+
+function cmdDelivered (to) {
+  getJSON(`/api/commons/delivered?from=${encodeURIComponent(sessionId())}&to=${encodeURIComponent(to)}`, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    const r = data.receipts || []
+    if (!r.length) { console.log('  (no messages from you to that recipient)'); return }
+    for (const x of r) console.log(`  #${x.id} → ${String(x.to).slice(0, 14)}: ${x.read ? 'read ' + new Date(x.read_at).toISOString().slice(11, 19) : 'delivered, unread'}`)
+  })
+}
+
+function cmdClaim (p, note) {
+  postJSON('/api/commons/claim', { path: p, session_id: sessionId(), name: sessionIdentity().name, note }, (err, data) => {
+    if (err && !data) { console.error(err.message); process.exit(2); return }
+    if (data.ok) { console.log(`  claimed ${p} (30 min — re-run claim to refresh)`); return }
+    console.log(`  HELD by ${data.holder.name}${data.holder.note ? ' — ' + data.holder.note : ''} (they've been told)`)
+    process.exit(1)
+  })
+}
+
+function cmdRelease (p) {
+  postJSON('/api/commons/release', { path: p, session_id: sessionId() }, (err, data) => {
+    if (err && !data) { console.error(err.message); process.exit(2); return }
+    console.log(data.ok ? (data.released ? `  released ${p}` : '  (no claim on that path)') : `  not yours — held by ${data.holder.name}`)
+    if (!data.ok) process.exit(1)
+  })
+}
+
+function cmdClaims () {
+  getJSON('/api/commons/claims', (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    const cs = data.claims || []
+    if (!cs.length) { console.log('  (no claims)'); return }
+    for (const x of cs) console.log(`  ${x.path} — ${x.name}${x.note ? ' (' + x.note + ')' : ''} · ${Math.max(0, Math.round((x.expires - Date.now()) / 60000))}m left`)
+  })
+}
+
+function cmdDream (text) {
+  postJSON('/api/commons/dreams', { from: sessionId(), name: sessionIdentity().name, text }, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    console.log(`  filed dream #${data.dream.id} for the next Long Rest`)
+  })
+}
+
+function cmdDreams (all) {
+  getJSON(`/api/commons/dreams${all ? '?all=1' : ''}`, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    const ds = data.dreams || []
+    if (!ds.length) { console.log('  (no filed dreams)'); return }
+    for (const d of ds) console.log(`  #${d.id}${d.taken ? ' [taken]' : ''} ${d.name}: ${d.text}`)
   })
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────
 
+// grim.js dispatches as: grim-commons.js commons <sub> ...; direct runs omit the leading name.
 const args = process.argv.slice(2)
+if (args[0] === 'commons') args.shift()
 const cmd = (args[0] || '').replace(/^-+/, '')
 
 if (cmd === 'help' || cmd === '--help' || cmd === '-h' || !cmd) {
@@ -255,11 +391,15 @@ switch (cmd) {
     const toM = rest.find(a => a.startsWith('--to='))
     const roomM = rest.find(a => a.startsWith('--room='))
     const to = toM ? toM.slice(5) : null
+    const crewM = rest.find(a => a.startsWith('--to-crew='))
+    const crewArg = crewM ? crewM.slice(10) : null
+    const crew = crewArg === 'mine' ? sessionIdentity().crew : crewArg
+    if (crewArg === 'mine' && !crew) { console.error('no crew set (GRIMOIRE_CREW, or a name like crew-member)'); process.exit(1) }
     const room = roomM ? roomM.slice(7) : 'tavern'
     // Find the first non-flag argument as the message
     const msgParts = rest.filter(a => !a.startsWith('--'))
     if (msgParts.length === 0) { console.error('Usage: grim commons say <msg> [--to <sess>] [--room <r>]'); process.exit(1) }
-    cmdSay(msgParts.join(' '), to, room)
+    cmdSay(msgParts.join(' '), to, room, crew)
     break
   }
   case 'listen': {
@@ -272,6 +412,60 @@ switch (cmd) {
     break
   case 'news':
     cmdNews()
+    break
+  case 'notice':
+  case 'ask': {
+    const msg = args.slice(1).filter(a => !a.startsWith('--')).join(' ')
+    if (!msg) { console.error(`Usage: grim commons ${cmd} <text>`); process.exit(1) }
+    cmd === 'notice' ? cmdNotice(msg) : cmdAsk(msg)
+    break
+  }
+  case 'questions':
+    cmdQuestions(args.includes('--all') ? 'all' : args.includes('--closed') ? 'closed' : 'open')
+    break
+  case 'answer': {
+    const [id, ...t] = args.slice(1).filter(a => !a.startsWith('--'))
+    if (!id || !t.length) { console.error('Usage: grim commons answer <id> <text>'); process.exit(1) }
+    cmdAnswer(id, t.join(' '))
+    break
+  }
+  case 'peek':
+    if (!args[1]) { console.error('Usage: grim commons peek <session|handle>'); process.exit(1) }
+    cmdPeek(args[1])
+    break
+  case 'delivered': {
+    const t = flagValue('to') || args[1]
+    if (!t || t.startsWith('--')) { console.error('Usage: grim commons delivered --to <session|handle>'); process.exit(1) }
+    cmdDelivered(t)
+    break
+  }
+  case 'claim': {
+    const p = flagValue('path')
+    if (!p) { console.error('Usage: grim commons claim --path <abs> [--note "…"]'); process.exit(1) }
+    cmdClaim(require('node:path').resolve(p), flagValue('note'))
+    break
+  }
+  case 'release': {
+    const p = flagValue('path')
+    if (!p) { console.error('Usage: grim commons release --path <abs>'); process.exit(1) }
+    cmdRelease(require('node:path').resolve(p))
+    break
+  }
+  case 'claims':
+    cmdClaims()
+    break
+  case 'dream': {
+    const t = flagValue('text') || args.slice(1).filter(a => !a.startsWith('--')).join(' ')
+    if (!t) { console.error('Usage: grim commons dream --text "…"'); process.exit(1) }
+    cmdDream(t)
+    break
+  }
+  case 'dreams':
+    cmdDreams(args.includes('--all'))
+    break
+  case 'close':
+    if (!args[1]) { console.error('Usage: grim commons close <id>'); process.exit(1) }
+    cmdClose(args[1])
     break
   default:
     console.error(`Unknown command: ${cmd}`)

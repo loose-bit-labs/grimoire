@@ -31,7 +31,7 @@ requireMode('local')
 
 const GM_SYSTEM = `You are the GM — the Game Master of this knowledge graph. You know everything that's been recorded. You think slowly, in systems and consequences. You surface what matters. Your output is JSON. Respond in English only.`
 
-function dreamPrompt(stats, recentIds, orphanSample, denseTags) {
+function dreamPrompt(stats, recentIds, orphanSample, denseTags, filed = []) {
   return `Analyze this knowledge graph state and dream about what it means.
 
 GRAPH STATS:
@@ -45,7 +45,7 @@ ${JSON.stringify(orphanSample, null, 2)}
 
 DENSEST TAGS (most entities):
 ${JSON.stringify(denseTags, null, 2)}
-
+${filed.length ? `\nTOPICS FILED BY SESSIONS FOR THIS DREAM (think about each; reflect them in patterns/gaps/suggestions):\n${filed.map(d => `- (${d.name}) ${d.text}`).join('\n')}\n` : ''}
 Return a JSON object with:
 {
   "summary": "2-3 sentence overview of what the graph reveals",
@@ -172,6 +172,18 @@ async function curate() {
 
 // ── Core ──────────────────────────────────────────────────────────────────────
 
+// Topics sessions filed via `grim commons dream`. Dry runs only look; real runs take them.
+// Never fatal — the dream is fine without them.
+async function takeFiledDreams(peekOnly) {
+  try {
+    const base = require('../lib/env').lblEndpoint('grimoire')
+    if (!base) return []
+    const res = await fetch(new URL(peekOnly ? '/api/commons/dreams' : '/api/commons/dreams/take', base),
+      { method: peekOnly ? 'GET' : 'POST', signal: AbortSignal.timeout(5000) })
+    return (await res.json()).dreams || []
+  } catch { return [] }
+}
+
 async function longRest({ dryRun = false } = {}) {
   const graph = await loadGraph()
   const now   = new Date()
@@ -212,7 +224,7 @@ async function longRest({ dryRun = false } = {}) {
   process.stdout.write(`  The GM is dreaming... `)
 
   const raw = await ask({
-    prompt:  dreamPrompt(stats, recentIds, orphanSample, denseTags),
+    prompt:  dreamPrompt(stats, recentIds, orphanSample, denseTags, await takeFiledDreams(dryRun)),
     system:  GM_SYSTEM,
     task:    'dreaming',
     json:    true,

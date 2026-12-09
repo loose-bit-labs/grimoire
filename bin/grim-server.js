@@ -741,7 +741,8 @@ app.post('/api/commons', (req, res) => {
   const { from, body, to, room } = req.body || {}
   if (!body) return res.status(400).json({ error: 'body required' })
   if (!from) return res.status(400).json({ error: 'from required' })
-  const msg = commons.postMessage(from, body, to, room || 'tavern')
+  const { crew, name } = req.body || {}
+  const msg = commons.postMessage(from, body, to, room || 'tavern', crew, name)
   res.json({ message: msg })
 })
 
@@ -773,6 +774,85 @@ app.delete('/api/commons/doorbell', (req, res) => {
   if (!session_id) return res.status(400).json({ error: 'session_id required' })
   const msgs = commons.clearDoorbell(session_id)
   res.json({ cleared: msgs.length })
+})
+
+// GET /api/commons/peek?who=<session|handle> — unread mail, WITHOUT marking it read
+app.get('/api/commons/peek', (req, res) => {
+  if (!req.query.who) return res.status(400).json({ error: 'who required' })
+  res.json({ mail: commons.peek(req.query.who) })
+})
+
+// GET /api/commons/delivered?from=&to= — delivery + read receipts for messages from→to
+app.get('/api/commons/delivered', (req, res) => {
+  const { from, to } = req.query
+  if (!from || !to) return res.status(400).json({ error: 'from and to required' })
+  res.json({ receipts: commons.delivered(from, to) })
+})
+
+// Claims: POST claim / release, GET list
+app.post('/api/commons/claim', (req, res) => {
+  const { path: p, session_id, name, note } = req.body || {}
+  if (!p || !session_id) return res.status(400).json({ error: 'path and session_id required' })
+  const r = commons.claim(p, session_id, name, note)
+  res.status(r.ok ? 200 : 409).json(r)
+})
+app.post('/api/commons/release', (req, res) => {
+  const { path: p, session_id } = req.body || {}
+  if (!p || !session_id) return res.status(400).json({ error: 'path and session_id required' })
+  const r = commons.release(p, session_id)
+  res.status(r.ok ? 200 : 409).json(r)
+})
+app.get('/api/commons/claims', (req, res) => res.json({ claims: commons.listClaims() }))
+
+// Dreams: file work for the overnight Long Rest; the rest takes (and marks) them
+app.post('/api/commons/dreams', (req, res) => {
+  const { from, text, name } = req.body || {}
+  if (!from || !text) return res.status(400).json({ error: 'from and text required' })
+  res.json({ dream: commons.fileDream(from, text, name) })
+})
+app.get('/api/commons/dreams', (req, res) => res.json({ dreams: commons.listDreams(req.query.all === '1') }))
+app.post('/api/commons/dreams/take', (req, res) => res.json({ dreams: commons.takeDreams() }))
+
+// POST /api/commons/notice — broadcast a notice (read-once per session via /news)
+app.post('/api/commons/notice', (req, res) => {
+  const { from, body, name } = req.body || {}
+  if (!from || !body) return res.status(400).json({ error: 'from and body required' })
+  res.json({ notice: commons.postNotice(from, body, name) })
+})
+
+// POST /api/commons/questions — ask an open question
+app.post('/api/commons/questions', (req, res) => {
+  const { from, body, name } = req.body || {}
+  if (!from || !body) return res.status(400).json({ error: 'from and body required' })
+  res.json({ question: commons.askQuestion(from, body, name) })
+})
+
+// GET /api/commons/questions?status=open|closed|all
+app.get('/api/commons/questions', (req, res) => {
+  res.json({ questions: commons.listQuestions(req.query.status || 'open') })
+})
+
+// POST /api/commons/questions/:id/answer
+app.post('/api/commons/questions/:id/answer', (req, res) => {
+  const { from, body, name } = req.body || {}
+  if (!from || !body) return res.status(400).json({ error: 'from and body required' })
+  const q = commons.answerQuestion(req.params.id, from, body, name)
+  if (!q) return res.status(404).json({ error: 'no such question' })
+  res.json({ question: q })
+})
+
+// POST /api/commons/questions/:id/close
+app.post('/api/commons/questions/:id/close', (req, res) => {
+  const q = commons.closeQuestion(req.params.id, (req.body || {}).by)
+  if (!q) return res.status(404).json({ error: 'no such question' })
+  res.json({ question: q })
+})
+
+// POST /api/commons/news — mail + new notices + new questions for a session (advances cursors, clears mail)
+app.post('/api/commons/news', (req, res) => {
+  const { session_id } = req.body || {}
+  if (!session_id) return res.status(400).json({ error: 'session_id required' })
+  res.json(commons.getNews(session_id))
 })
 
 // ── MCP (Streamable HTTP transport) ──────────────────────────────────────────

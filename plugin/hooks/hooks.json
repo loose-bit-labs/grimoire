@@ -1,5 +1,5 @@
 {
-  "description": "Grimoire session lifecycle hooks — auto-load briefing on start, remind to save on stop",
+  "description": "Grimoire session lifecycle hooks — auto-load briefing on start, commons presence + mail each prompt, remind to save on stop",
   "hooks": {
     "SessionStart": [
       {
@@ -17,6 +17,16 @@
           {
             "type": "command",
             "command": "echo '{\"remind\": true, \"message\": \"Run /save to write your save state to Grimoire before you go.\"}'"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/../bin/grim-commons.js\" hail --once >/dev/null 2>&1; node \"${CLAUDE_PLUGIN_ROOT}/../bin/grim-commons.js\" news --quiet 2>/dev/null || true"
           }
         ]
       }
