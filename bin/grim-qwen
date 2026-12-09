@@ -502,6 +502,10 @@ All other args pass through to qwen.`
       model: {
         maxTokens: Number(this.ctxTokens) || 180081,
       },
+      // qwen-code defers MCP/web tools behind a tool_search step (threshold 0 = never
+      // preload). Local quants fumble that two-step dance ("bridge refused" loops), so
+      // preload every deferred schema that fits (threshold = % of context window).
+      tools: { toolSearch: { threshold: 100 } },
       sessionExpiryEnabled: false,
     }
   }
