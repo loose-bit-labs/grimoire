@@ -6,6 +6,6 @@ After=grimoire.service
 Type=oneshot
 WorkingDirectory=/mnt/eighty/userspace/vgvm/src/me/grimoire
 EnvironmentFile=/mnt/eighty/userspace/vgvm/src/me/grimoire/.env
-ExecStart=/usr/bin/node bin/grim-outbox-scan.js
+ExecStart=%h/.grimoire/bin/node bin/grim-outbox-scan.js
 StandardOutput=journal
 StandardError=journal

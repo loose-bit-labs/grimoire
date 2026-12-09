@@ -5,6 +5,6 @@ Description=grim KB curation scanner — health scan daily
 Type=oneshot
 WorkingDirectory=/mnt/eighty/userspace/vgvm/src/me/grimoire
 EnvironmentFile=/mnt/eighty/userspace/vgvm/src/me/grimoire/.env
-ExecStart=/usr/bin/node bin/grim-rest-curation-scan.js
+ExecStart=%h/.grimoire/bin/node bin/grim-rest-curation-scan.js
 StandardOutput=journal
 StandardError=journal
