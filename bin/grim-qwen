@@ -46,14 +46,28 @@ const { spawn } = require('node:child_process')
 const REPO        = path.resolve(__dirname, '..')
 
 // Resolve the qwen-code CLI path. Priority:
-//   1. QWEN_CLI_DIR env var (absolute path to the qwen-code repo root)
-//   2. Search upward from the script location for a dist/cli.js
-//   3. Hardcoded relative fallback (works when both repos share a parent)
+//   1. QWEN_CLI_DIR env var (repo root with dist/cli.js, or package dir with cli.js)
+//   2. The globally npm-installed @qwen-code/qwen-code (under the running node's prefix)
+//   3. An npm-installed `qwen` found on $PATH (any node's prefix — nvm switches shouldn't matter)
+//   4. Search upward from the script location for a dist/cli.js
+//   5. Hardcoded relative fallback (works when both repos share a parent)
 function resolveQwenCli() {
   if (process.env.QWEN_CLI_DIR) {
-    const p = path.join(process.env.QWEN_CLI_DIR, 'dist', 'cli.js')
-    if (fs.existsSync(p)) return p
+    for (const p of [path.join(process.env.QWEN_CLI_DIR, 'dist', 'cli.js'),
+                     path.join(process.env.QWEN_CLI_DIR, 'cli.js')]) {
+      if (fs.existsSync(p)) return p
+    }
     console.error(`⚠ QWEN_CLI_DIR=${process.env.QWEN_CLI_DIR} → cli.js not found`)
+  }
+  const globalPkg = path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules',
+                                 '@qwen-code', 'qwen-code', 'cli.js')
+  if (fs.existsSync(globalPkg)) return globalPkg
+  for (const d of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    try {
+      const real = fs.realpathSync(path.join(d, 'qwen'))
+      const p = path.join(path.dirname(real), 'cli.js')
+      if (fs.existsSync(p)) return p
+    } catch { /* not in this dir */ }
   }
   // Search upward: look for dist/cli.js starting from script's parent
   let dir = path.resolve(__dirname, '..')
@@ -63,10 +77,20 @@ function resolveQwenCli() {
     dir = path.join(dir, '..')
   }
   // Fallback: relative to grimoire repo
-  return path.join(REPO, '..', '..', '3rd', 'qwen-code', 'dist', 'cli.js')
+  const legacy = path.join(REPO, '..', '..', '3rd', 'qwen-code', 'dist', 'cli.js')
+  return fs.existsSync(legacy) ? legacy : null
 }
 
 const QWEN_CLI = resolveQwenCli()
+
+// Fail with a useful message instead of node's MODULE_NOT_FOUND.
+function needQwenCli() {
+  if (QWEN_CLI) return QWEN_CLI
+  console.error(`qwen-code not found for node ${process.version} (${process.execPath}).
+Install it for this node:  npm install -g @qwen-code/qwen-code@latest
+(or set QWEN_CLI_DIR to an existing install)`)
+  process.exit(1)
+}
 const GRIMOIRE_HOME = process.env.GRIMOIRE_HOME
   || path.join(os.homedir(), '.grimoire')
 const LIB_ENV     = path.join(GRIMOIRE_HOME, 'lib', 'env.js')
@@ -343,9 +367,9 @@ class SessionNames {
 class QwenSovereign {
   constructor(env = process.env) {
     this.env = env
-    // Args after the 'qwen' binary. If invoked as `grim qwen …`, skip 'qwen'.
+    // Args after the 'grim-qwen' binary.
     const args = process.argv.slice(2)
-    // A leading bare token is a positional host: `qwen tbona`.
+    // A leading bare token is a positional host: `grim-qwen tbona`.
     const posHost = (args[0] && !args[0].startsWith('-')) ? args.shift() : null
     this.names = new SessionNames()
     this.qwenArgs = this.names.applyTo(args)
@@ -383,7 +407,7 @@ class QwenSovereign {
 
     if (this.showHelp || this.listSessions) return
     if (!this.upstream) {
-      throw new Error(`no upstream resolved — pass a host (qwen <host>), set QWEN_UPSTREAM to a URL, or QWEN_ENDPOINT to a known lbl-config key (tried '${env.QWEN_ENDPOINT || 'coding'}')`)
+      throw new Error(`no upstream resolved — pass a host (grim-qwen <host>), set QWEN_UPSTREAM to a URL, or QWEN_ENDPOINT to a known lbl-config key (tried '${env.QWEN_ENDPOINT || 'coding'}')`)
     }
     this.host = new URL(this.upstream).hostname
   }
@@ -427,10 +451,10 @@ class QwenSovereign {
     return `Qwen Sovereign — run Qwen Code on your own model.
 
 Usage:
-  qwen [<host>] [qwen args…]
+  grim-qwen [<host>] [qwen args…]
 
   <host>   bare llama-server host, used directly:
-             qwen HOST            # → HOST on port 11311
+             grim-qwen HOST       # → HOST on port 11311
            omit it and the upstream resolves from lbl-config (same as grim-portal).
 
 Environment (all optional):
@@ -447,7 +471,7 @@ Environment (all optional):
 
 Filters run on the wire so a text-only model never receives an image block.
 Session names: --resume/-s accepts a NAME (e.g. "nezumi"), not just a UUID.
-'qwen --sessions' lists known sessions.
+'grim-qwen --sessions' lists known sessions.
 
 All other args pass through to qwen.`
   }
@@ -509,7 +533,8 @@ All other args pass through to qwen.`
     }
     if (this.showHelp) {
       console.log(this.usage() + '\n')
-      const child = spawn('qwen', ['--help'], { stdio: 'inherit' })
+      // Call the real CLI directly — never by name, which could resolve back to this wrapper.
+      const child = spawn(process.execPath, [needQwenCli(), '--help'], { stdio: 'inherit' })
       await new Promise(res => child.on('close', res))
       return
     }
@@ -566,7 +591,7 @@ All other args pass through to qwen.`
     }
 
     const child = spawn('node', [
-      QWEN_CLI,
+      needQwenCli(),
       '--auth-type', 'openai',
       '--openai-base-url', `http://127.0.0.1:${this.proxyPort}/v1`,
       '--openai-api-key', 'local',
