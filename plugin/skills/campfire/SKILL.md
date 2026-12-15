@@ -66,6 +66,8 @@ git status -sb
 
 Never commit or push without that answer. If the push is rejected (behind origin), `git pull --rebase` and retry once; on conflict, stop and report.
 
+**Conflicts (pull, rebase, or stash pop):** never resolve by taking one side wholesale — "keep mine", "keep upstream", `--ours`/`--theirs`, or re-committing your local copy of the file. First show the user what the *other* side would lose (`git diff <yours> <theirs> -- <file>`) and merge by hand so both sides' content survives. A resolution that deletes more than it adds is a red flag — stop and ask. (2026-12-15: a "keep upstream" resolution on meinherz re-committed a stale local ROADMAP.md and silently dropped ~30 lines of other sessions' work.)
+
 ### Step 5 — Hand Off
 
 When Steps 1-4 are complete, output this exact block:
