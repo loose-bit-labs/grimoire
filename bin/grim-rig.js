@@ -364,13 +364,34 @@ const UP   = '●'
 const DOWN = '○'
 const DASH = '—'
 
+const GPU_COL_MAX = 28
+
+/**
+ * Compact GPU name for the table. lspci-style names put the marketing name in
+ * brackets/parens ("GP102GL [Tesla P40] ×2", "Kaby Lake-S GT2 (HD Graphics 630)") —
+ * prefer that, keep any ×N suffix, drop vendor prefixes, cap the width.
+ */
+function gpuName(name) {
+  let n = String(name || '').replace(/^NVIDIA /, '').replace(/^AMD /, '')
+  const count = (/\s*(×\d+)$/.exec(n) || [])[1] || ''
+  if (count) n = n.slice(0, n.lastIndexOf(count)).trim()
+  const inner = /\[([^\]]+)\]/.exec(n) || /\(([^)]+)\)/.exec(n)
+  if (inner) n = inner[1]
+  n = count ? `${n} ${count}` : n
+  return n.length > GPU_COL_MAX ? n.slice(0, GPU_COL_MAX - 1) + '…' : n
+}
+
+/** VRAM "used/total GB" and percent — '—' when the box reports no VRAM (no NaN%). */
+function vramCells(gpu) {
+  if (!gpu || !(gpu.total > 0)) return { vram: DASH, pct: DASH }
+  const gb = n => (n / 1024).toFixed(1)
+  return { vram: `${gb(gpu.used)}/${gb(gpu.total)} GB`, pct: `${Math.round(gpu.used / gpu.total * 100)}%` }
+}
+
 function fmtGPU(gpu) {
   if (!gpu) return null
-  const gb    = n => (n / 1024).toFixed(1)
-  const pct   = Math.round(gpu.used / gpu.total * 100)
-  // Strip verbose vendor prefixes for compact display
-  const name  = gpu.name.replace(/^NVIDIA /, '').replace(/^AMD /, '')
-  return `${name}  ${gb(gpu.used)}/${gb(gpu.total)} GB  ${pct}%`
+  const { vram, pct } = vramCells(gpu)
+  return `${gpuName(gpu.name)}  ${vram}  ${pct}`
 }
 
 function fmtServices(services) {
@@ -382,35 +403,40 @@ function fmtAge(sec) {
   return sec < 120 ? `${sec}s` : sec < 7200 ? `${Math.round(sec / 60)}m` : `${Math.round(sec / 3600)}h`
 }
 
+/** "SEEN" cell: report age (push path); blank when the source has no age (hub's ssh path). */
+function seenCell(r) {
+  if (r.state === undefined) return ''
+  if (r.lastSeen == null) return 'never'
+  return (r.state === 'stale' ? '⚠ ' : '') + fmtAge(r.lastSeen)
+}
+
+/** Build the table rows (pure — tested). */
+function displayRows(results) {
+  const header = ['HOST', 'GPU', 'VRAM', 'USE', 'SEEN', 'MODEL / SERVICES']
+  const rows = results.map(r => {
+    const seen = seenCell(r)
+    if (!r.reachable) {
+      const why = r.state === undefined ? `${DOWN} unreachable` : r.lastSeen == null ? `${DOWN} no report` : `${DOWN} silent`
+      return [r.label, why, '', '', seen, '']
+    }
+    const { vram, pct } = vramCells(r.gpu)
+    const tail = fmtServices(r.services) || (r.note ? r.note : DASH)
+    return [r.label, r.gpu ? gpuName(r.gpu.name) : DASH, vram, pct, seen, tail]
+  })
+  const width = header.map((h, i) => Math.max(h.length, ...rows.map(row => row[i].length)))
+  const right = new Set([2, 3])   // numbers right-aligned
+  const fmt = row => row.map((c, i) => i === row.length - 1 ? c : right.has(i) ? c.padStart(width[i]) : c.padEnd(width[i])).join('  ').trimEnd()
+  return [fmt(header), ...rows.map(fmt)]
+}
+
 function display(results, elapsed) {
   const time = new Date().toTimeString().slice(0, 8)
-  const BAR  = '─'.repeat(62)
-
-  console.log(`\n  GRIMOIRE RIG  ${BAR.slice(14)}  ${time}\n`)
-
-  for (const r of results) {
-    const label  = r.label.padEnd(10)
-    if (!r.reachable) {
-      const why = r.state === 'down' ? (r.lastSeen == null ? 'no report' : `silent ${fmtAge(r.lastSeen)}`) : 'unreachable'
-      console.log(`  ${label}  ${why}`)
-      continue
-    }
-
-    const gpuStr = fmtGPU(r.gpu)
-    const svcStr = fmtServices(r.services)
-
-    const parts = [label]
-    if (gpuStr) parts.push(gpuStr.padEnd(38))
-    else        parts.push(DASH.padEnd(38))
-    if (svcStr) parts.push(svcStr)
-    else if (r.note) parts.push(`(${r.note})`)
-    else        parts.push(DASH)
-
-    if (r.state === 'stale') parts.push(`⚠ stale ${fmtAge(r.lastSeen)}`)
-    console.log(`  ${parts.join('  ')}`)
-  }
-
-  console.log(`\n  ${UP} running  ${DOWN} stopped    ${elapsed}ms\n`)
+  const lines = displayRows(results)
+  const w = Math.max(...lines.map(l => l.length))
+  const title = 'GRIMOIRE RIG'
+  console.log(`\n  ${title}  ${'─'.repeat(Math.max(4, w - title.length - time.length - 4))}  ${time}\n`)
+  for (const l of lines) console.log(`  ${l}`)
+  console.log(`\n  ${UP} running  ${DOWN} stopped/silent  ⚠ stale report    ${elapsed}ms\n`)
 }
 
 // ── Status command ────────────────────────────────────────────────────────────
@@ -1653,7 +1679,7 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
   }
 }
 
-module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, fleetFromReports, rosterName, summarizeStatus, hubIsSelf, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
+module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, gpuName, displayRows, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, fleetFromReports, rosterName, summarizeStatus, hubIsSelf, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
 
 // ── History (Prometheus query_range) ──────────────────────────────────────────
 

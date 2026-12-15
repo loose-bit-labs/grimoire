@@ -1,7 +1,7 @@
 'use strict'
 const { test } = require('node:test')
 const assert   = require('node:assert/strict')
-const { parseVRAM, parseBoxOutput, fmtGPU, fmtServices, findBoxesForService, fleetToDisplay, resolveRigHub, fetchFleetRemote, parseDuration, toEpoch, summarize, fmt } = require('../bin/grim-rig')
+const { parseVRAM, parseBoxOutput, fmtGPU, fmtServices, gpuName, displayRows, findBoxesForService, fleetToDisplay, resolveRigHub, fetchFleetRemote, parseDuration, toEpoch, summarize, fmt } = require('../bin/grim-rig')
 
 // ── parseVRAM ─────────────────────────────────────────────────────────────────
 
@@ -91,6 +91,53 @@ test('fmtGPU: strips NVIDIA vendor prefix', () => {
 test('fmtGPU: strips AMD vendor prefix', () => {
   const s = fmtGPU({ name: 'AMD Radeon RX 7900', used: 1024, free: 15360, total: 16384 })
   assert.ok(!s.includes('AMD '))
+})
+
+// A box reporting 0 VRAM (iGPU, or an AMD card whose VRAM read failed) used to
+// render "NaN%" — the table must degrade to a dash, not garbage.
+test('fmtGPU: zero-VRAM box shows a dash, never NaN%', () => {
+  const s = fmtGPU({ name: 'HD Graphics 630', used: 0, free: 0, total: 0 })
+  assert.ok(!s.includes('NaN'), s)
+  assert.match(s, /—/)
+})
+
+// ── gpuName ───────────────────────────────────────────────────────────────────
+// lspci-style names bury the useful part in brackets/parens; long names used to
+// push every later column out of alignment.
+
+test('gpuName: prefers the bracketed/parenthesized marketing name, keeps ×N', () => {
+  assert.equal(gpuName('GP102GL [Tesla P40] ×2'), 'Tesla P40 ×2')
+  assert.equal(gpuName('Kaby Lake-S GT2 (HD Graphics 630)'), 'HD Graphics 630')
+  assert.equal(gpuName('Radeon Pro V620 ×2'), 'Radeon Pro V620 ×2')
+})
+
+test('gpuName: caps width with an ellipsis', () => {
+  const n = gpuName('Crystal Well Integrated Graphics Controller')
+  assert.ok(n.length <= 28, n)
+  assert.ok(n.endsWith('…'))
+})
+
+// ── displayRows ───────────────────────────────────────────────────────────────
+
+test('displayRows: columns align across up, stale, silent and never-reported boxes', () => {
+  const rows = displayRows([
+    { label: 'aid', reachable: true, state: 'up', lastSeen: 3, gpu: { name: 'Radeon AI PRO R9700', used: 27955, total: 32666 }, services: [] },
+    { label: 'chonko', reachable: true, state: 'stale', lastSeen: 90, gpu: { name: 'GP102GL [Tesla P40] ×2', used: 32666, total: 49152 }, services: [] },
+    { label: 'nod', reachable: false, state: 'down', lastSeen: null, gpu: null, services: [] },
+    { label: 'vier', reachable: false, state: 'down', lastSeen: 900, gpu: null, services: [] },
+  ])
+  const seenCol = rows[0].indexOf('SEEN')
+  assert.ok(seenCol > 0)
+  for (const r of rows.slice(1)) assert.notStrictEqual(r[seenCol], ' ', `SEEN column misaligned: "${r}"`)
+  assert.match(rows[1], /3s/)
+  assert.match(rows[2], /⚠ 90s/, 'stale report shows its age with a warning')
+  assert.match(rows[3], /no report.*never/)
+  assert.match(rows[4], /silent.*15m/)
+})
+
+test('displayRows: no SEEN value for sources without report ages (hub ssh path)', () => {
+  const [, row] = displayRows([{ label: 'aid', reachable: true, gpu: null, services: [] }])
+  assert.doesNotMatch(row, /never|\ds\b/)
 })
 
 // ── fmtServices ───────────────────────────────────────────────────────────────
