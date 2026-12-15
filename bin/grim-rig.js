@@ -44,6 +44,7 @@ const { config, isLocal, lblEndpoint } = require('../lib/env')
 const { loadFleet } = require('../lib/fleet')
 const { scanProjects, projectStatus, toPrometheus } = require('../lib/hmm')
 const { probeLlama, renderProbe, probeToProm } = require('../lib/llama-probe')
+const rigDns = require('../lib/rig-dns')
 
 const LOCAL_HOSTNAME = os.hostname().toLowerCase()
 
@@ -1027,6 +1028,7 @@ async function buildSnapshot(boxes) {
   return {
     host: {
       hostname,
+      addresses: rigDns.lanAddresses(),
       cpuPercent: Math.round(cpuLoad * 100) / 100,
       memUsedMb: Math.round(memUsed / 1024 / 1024),
       memTotalMb: Math.round(memTotal / 1024 / 1024),
@@ -1272,11 +1274,14 @@ function summarizeStatus(name, data) {
  * Returns { boxes: [{name, util, vramUsed, vramTotal, temp, model, gpu, up, state, lastSeen}] }
  * state: up | stale | down; lastSeen: seconds since last report (null = never).
  */
+/** Roster name for a reporting hostname (label/host/alias match), or null if off-roster. */
+function rosterName(boxes, host) {
+  const box = (boxes || []).find(b => !b.skip && [b.label, b.host, ...(b.aliases || [])].includes(host))
+  return box ? (box.label || box.host) : null
+}
+
 function fleetFromReports(reports, boxes = [], now = Date.now()) {
-  const nameFor = host => {
-    const box = boxes.find(b => !b.skip && [b.label, b.host, ...(b.aliases || [])].includes(host))
-    return box ? (box.label || box.host) : host
-  }
+  const nameFor = host => rosterName(boxes, host) || host
   const latest = new Map()   // roster name → newest report
   for (const [host, rep] of reports) {
     const name = nameFor(host)
@@ -1418,7 +1423,7 @@ function serveDashboard({ port = 3003, listen = '0.0.0.0', hub = null }) {
  * @param {object} opts.boxes — loaded rig.json boxes
  * @returns {object} — { server, stop }
  */
-function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe = false, probeInterval = 60, nPredict = 16, probeTargets: probeTargetsArg = null, hub = null, pushInterval = 15 }) {
+function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe = false, probeInterval = 60, nPredict = 16, probeTargets: probeTargetsArg = null, hub = null, pushInterval = 15, hostSync = null }) {
   // Scrub X11 env vars so si.graphics() → xrandr fails instantly/silently
   // instead of spamming "X11 connection rejected" on every poll.
   delete process.env.DISPLAY
@@ -1438,6 +1443,49 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
   let lastPush = 0
   let pushFailing = false
 
+  // Hub-only host→IP sync (hostSync = { root, dnsFile }): reported LAN addresses →
+  // KB host entity (the authority) → dnsmasq hosts file (derived view).
+  const lastAddrs = new Map()   // roster name → last-seen IP key, so the KB is touched only on change
+  const warnedSpoof = new Set()
+  const regenDns = () => {
+    if (!hostSync || !hostSync.dnsFile) return
+    try {
+      const { scanHostEntities } = require('./grim-host')
+      if (rigDns.writeIfChanged(hostSync.dnsFile, rigDns.buildDnsHosts(scanHostEntities(hostSync.root)))) {
+        process.stderr.write(`grim rig serve: dns hosts rewritten → ${hostSync.dnsFile}\n`)
+      }
+    } catch (e) {
+      process.stderr.write(`grim rig serve: dns hosts regen failed: ${e.message}\n`)
+    }
+  }
+  const noteAddresses = (host, addrs, remote = null) => {
+    if (!hostSync) return
+    const name = rosterName(boxes, host)
+    if (!name) return                                   // only roster boxes get DNS
+    const ips = rigDns.publishableIps(addrs)
+    if (!ips.length) return                             // never wipe a box's DNS on an empty report
+    const from = remote && remote.replace(/^::ffff:/, '')
+    if (from && !ips.includes(from)) {                  // report must come from one of its own addresses
+      if (!warnedSpoof.has(name)) process.stderr.write(`grim rig serve: ignoring addresses for ${name} — report came from ${from}, not ${ips.join('/')}\n`)
+      warnedSpoof.add(name)
+      return
+    }
+    warnedSpoof.delete(name)
+    const key = ips.join(',')
+    if (lastAddrs.get(name) === key) return
+    try {
+      const result = rigDns.syncHostAddresses(hostSync.root, name, addrs)
+      lastAddrs.set(name, key)
+      if (result === 'updated') {
+        process.stderr.write(`grim rig serve: ${name} addresses → ${key} (KB updated)\n`)
+        regenDns()
+      }
+    } catch (e) {
+      process.stderr.write(`grim rig serve: host sync for ${name} failed: ${e.message}\n`)
+    }
+  }
+  regenDns()   // boot: publish whatever the KB already knows
+
   // Background poller loop
   let running = true
   const poll = async () => {
@@ -1445,6 +1493,7 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
       try {
         snapshot = await buildSnapshot(boxes)
         reports.set(snapshot.host.hostname, { snapshot, receivedAt: Date.now() })
+        if (!pushTo) noteAddresses(snapshot.host.hostname, snapshot.host.addresses)
         if (pushTo && Date.now() - lastPush >= pushInterval * 1000) {
           lastPush = Date.now()
           const ok = await postJson(pushTo, snapshot)
@@ -1497,6 +1546,7 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
         const host = report && report.host && String(report.host.hostname || '').toLowerCase()
         if (!host) throw new Error('report missing host.hostname')
         reports.set(host, { snapshot: report, receivedAt: Date.now() })
+        noteAddresses(host, report.host.addresses, req.socket.remoteAddress)
         res.writeHead(204)
         res.end()
       } catch (e) {
@@ -1582,6 +1632,7 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
     console.log(`  /fleet   — aggregate fleet status from pushed reports (JSON)`)
     console.log(`  /report  — POST: boxes push their /status snapshot here`)
     console.log(`  poll interval: ${interval}s`)
+    if (hostSync) console.log(`  host sync: reported addresses → KB host entities${hostSync.dnsFile ? ` → ${hostSync.dnsFile}` : ' (no GRIMOIRE_DNS_HOSTS — dnsmasq file off)'}`)
     console.log(pushTo ? `  push: ${pushTo} every ${pushInterval}s` : `  push: off (${selfHub ? 'this box is the hub' : 'no hub resolved'})`)
     if (probe && probeTargets.length > 0) {
       console.log(`  probe: ${probeTargets.length} llama box(es) every ${probeInterval}s → gen_llama_probe_*`)
@@ -1602,7 +1653,7 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
   }
 }
 
-module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, fleetFromReports, summarizeStatus, hubIsSelf, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
+module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, fleetFromReports, rosterName, summarizeStatus, hubIsSelf, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
 
 // ── History (Prometheus query_range) ──────────────────────────────────────────
 
@@ -1930,7 +1981,10 @@ async function main() {
     const nPredict = Number(args.predict) > 0 ? Number(args.predict) : 16
     const probeTargets = args._.slice(1)   // explicit hosts override roster enumeration
     const pushInterval = parseInt(args['push-interval'], 10) || 15
-    serve({ port, interval, listen, boxes, probe, probeInterval, nPredict, probeTargets, hub: resolveRigHub(), pushInterval })
+    // Hub with a local KB keeps host→IP current; GRIMOIRE_DNS_HOSTS (server .env)
+    // names the dnsmasq hostsdir file to derive, e.g. /var/lib/grimoire-dns/rig-hosts
+    const hostSync = isLocal ? { root: config.root, dnsFile: process.env.GRIMOIRE_DNS_HOSTS || null } : null
+    serve({ port, interval, listen, boxes, probe, probeInterval, nPredict, probeTargets, hub: resolveRigHub(), pushInterval, hostSync })
     return
   }
 

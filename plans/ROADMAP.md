@@ -58,6 +58,13 @@ the hub derives health from silence (up <45s, stale 45s–5m, down >5m/never) an
 serves `/fleet` from those reports — no hub→box polling. Exported as
 `grim_rig_last_report_seconds{node}`. Prometheus per-box `/metrics` scraping is
 unchanged. `remote_write` stays deferred. Shipped `dc59bc4`.
+**Extended 2026-12-15 — reports keep DNS current.** Each report carries the box's LAN
+IPv4 addresses (wired + wifi; virtual/Tailscale/link-local dropped). The hub (local KB)
+writes them into the `host_<name>` entity on change — roster boxes only, and only when the
+report arrives from one of the claimed addresses — then derives a dnsmasq `hostsdir` file
+(`GRIMOIRE_DNS_HOSTS` in aid's `.env`) from KB host entities. KB stays the host→IP authority
+per the sources-of-truth ruling; dnsmasq is the derived view. Supersedes phase 78's
+"generate one addn-hosts" plan for the server side.
 
 ## Ruling on port numbers (2026-07-24)
 
