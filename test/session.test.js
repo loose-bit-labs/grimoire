@@ -142,3 +142,37 @@ test('nextSessionId: uses max suffix, so a gap never reuses an existing id', () 
   assert.equal(nextSessionId(ids, '2026_11_22'), 'meta_session_2026_11_22_004')
   assert.equal(nextSessionId([], '2026_11_22'), 'meta_session_2026_11_22_001')
 })
+
+// ── saveSession against a stale index ─────────────────────────────────────────
+// The real KB's indexes/graph.json only changes when scribe runs, so a session
+// started since then is on disk but not in the index. Save must still: (a) never
+// reuse an existing id (that overwrote another conversation's session), and
+// (b) find the session named by --session. Runs in a child so GRIMOIRE_ROOT is
+// set before lib/env loads.
+test('saveSession: stale index never overwrites a session and still finds --session', () => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path')
+  const { execFileSync } = require('node:child_process')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'grim-session-'))
+  fs.mkdirSync(path.join(root, 'indexes'))
+  fs.writeFileSync(path.join(root, 'indexes', 'graph.json'), JSON.stringify({ entities: {}, edges: [] }))
+  const script = `
+    const s = require(${JSON.stringify(path.join(__dirname, '..', 'bin', 'grim-session.js'))})
+    ;(async () => {
+      const a  = await s.startSession('open elsewhere')
+      const b  = await s.saveSession({ summary: 'first' })
+      const c  = await s.saveSession({ summary: 'second' })
+      const d  = await s.saveSession({ sessionId: a.id, summary: 'mine' })
+      process.stdout.write(JSON.stringify([a.id, b.id, c.id, d.id]))
+    })().catch(e => { console.error(e); process.exit(1) })`
+  try {
+    const out = execFileSync(process.execPath, ['-e', script], { env: { ...process.env, GRIMOIRE_ROOT: root }, encoding: 'utf8' })
+    const [a, b, c, d] = JSON.parse(out.slice(out.indexOf('[')))
+    assert.equal(new Set([a, b, c]).size, 3, 'id-less saves must each get a fresh session')
+    assert.equal(d, a, '--session must resolve an unindexed session')
+    const read = id => JSON.parse(fs.readFileSync(path.join(root, 'entities', 'meta', id.replace(/_/g, '-') + '.json'), 'utf8'))
+    assert.equal(read(a).summary, 'mine')
+    assert.equal(read(b).summary, 'first', 'second save must not overwrite the first')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

@@ -26,7 +26,7 @@ const os        = require('node:os')
 const minimist  = require('minimist')
 const axios     = require('axios')
 const { loadGraph, loadEntity, saveEntity } = require('../lib/graph')
-const { writeEntity }                       = require('../lib/entities')
+const { writeEntity, entityDir }          = require('../lib/entities')
 const { config, isLocal, isRemote, requireMode } = require('../lib/env')
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -319,13 +319,25 @@ function nextSessionId(ids, dateStr) {
   return `${todayPrefix}${String(max + 1).padStart(3, '0')}`
 }
 
+// Session files on disk. indexes/graph.json is stale until scribe runs, so a
+// session started or saved since then is only findable here. Missing these
+// made ids collide (overwriting a session) and made `--session` miss.
+function sessionFiles() {
+  const dir = entityDir('Session')
+  if (!fs.existsSync(dir)) return []
+  return fs.readdirSync(dir)
+    .filter(f => f.startsWith('meta-session-') && f.endsWith('.json'))
+    .map(f => ({ id: f.slice(0, -5).replace(/-/g, '_'), file: path.join(dir, f) }))
+}
+
 async function startSession(topic) {
   requireMode('local')
   const graph = await loadGraph()
   const now   = new Date().toISOString()
   const dateStr = now.slice(0, 10).replace(/-/g, '_')
 
-  const id     = nextSessionId(Object.keys(graph.entities), dateStr)
+  const onDisk = sessionFiles().map(s => s.id)
+  const id     = nextSessionId([...Object.keys(graph.entities), ...onDisk], dateStr)
   const entity = {
     '@type':      'Session',
     '@id':        id,
@@ -343,8 +355,8 @@ async function startSession(topic) {
     metadata: { dateCreated: now.slice(0, 10), source: 'session' },
   }
 
-  writeEntity(entity, graph)
-  return { id, startedAt: now }
+  const { file } = writeEntity(entity, graph)
+  return { id, startedAt: now, file }
 }
 
 // Resolve a session reference: exact @id first, then name, then topic
@@ -373,15 +385,22 @@ async function saveSession({ sessionId, topic, summary, learned = [], nextSteps 
   }
 
   requireMode('local')
-  let graph = await loadGraph()
-  const now = new Date().toISOString()
+  const graph = await loadGraph()
+  const now   = new Date().toISOString()
 
-  let target = findSession(allEntitiesOfType('Session', graph), sessionId)
+  // Resolve against the session files, not the (possibly stale) index.
+  const readSession = file => ({ ...JSON.parse(fs.readFileSync(file, 'utf8')), _file: file })
+  let target = findSession(sessionFiles().map(s => readSession(s.file)), sessionId)
   if (!target) {
     const created = await startSession(topic || sessionId || 'Session')
-    graph  = await loadGraph()
-    target = allEntitiesOfType('Session', graph).find(s => s['@id'] === created.id)
-    if (!target) throw new Error(`session ${created.id} vanished after create`)
+    target = readSession(created.file)
+  }
+  // Register it in this in-memory graph so saveEntity can find an unindexed one.
+  const file = target._file
+  delete target._file
+  graph.entities[target['@id']] = graph.entities[target['@id']] || {
+    '@type': 'Session', '@id': target['@id'], name: target.name,
+    tags: target.tags, relationships: {}, file: path.relative(config.root, file),
   }
 
   target.endedAt   = now
