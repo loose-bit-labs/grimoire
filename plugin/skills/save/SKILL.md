@@ -2,7 +2,7 @@
 name: save
 description: Save the current session to Grimoire — summary, decisions, things learned, next steps. Run at the end of a work session.
 argument-hint: [summary]
-allowed-tools: [mcp__grimoire__session_save, mcp__grimoire__tome_remember, mcp__grimoire__tome_relate, mcp__grimoire__noise_floor_think]
+allowed-tools: [mcp__grimoire__session_save, mcp__grimoire__tome_remember, mcp__grimoire__tome_relate, mcp__grimoire__noise_floor_think, Bash, AskUserQuestion]
 ---
 
 # /save — Write Save
@@ -25,13 +25,33 @@ Optional summary hint: $ARGUMENTS
 
 3. If any relationships between existing entities were established, call `mcp__grimoire__tome_relate`
 
-4. Call `mcp__grimoire__session_save` with the full summary object
+4. **Commit & push check** — follow the procedure below *before* saving, so the summary can record what landed (commit hashes) or what was left uncommitted (put that in next steps).
 
-5. Post a brief thought to the noise floor via `mcp__grimoire__noise_floor_think`:
+5. Call `mcp__grimoire__session_save` with the full summary object
+
+6. Post a brief thought to the noise floor via `mcp__grimoire__noise_floor_think`:
    - type: "decision"
    - text: one-line summary of the session
 
-6. Confirm: *"Save complete. See you next load."*
+7. Confirm: *"Save complete. See you next load."*
+
+## Commit & push check
+
+Uncommitted edits left on a box block the next `git pull` there (a roadmap edit is the usual culprit). Never end a session with the repo dirty or unpushed without asking.
+
+For the working-directory repo (and the grimoire repo, if different and touched this session), run:
+
+```bash
+git status -sb
+```
+
+- **Clean and not `[ahead N]`** → note "clean" and move on.
+- **Dirty or ahead** → show the user the list of changed files and unpushed commits, then **ask** (AskUserQuestion) whether to:
+  1. **Commit + push** — commit only this session's changes (by name, never `git add -A`; leave unrelated or untracked debris alone and say so), with a conventional message, then `git push`
+  2. **Commit only** — commit locally, don't push
+  3. **Leave it** — do nothing, but say plainly what's left uncommitted so the next session or box isn't surprised
+
+Never commit or push without that answer. If the push is rejected (behind origin), `git pull --rebase` and retry once; on conflict, stop and report.
 
 ## JSON format rules
 
