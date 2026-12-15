@@ -217,6 +217,8 @@ function fleetToDisplay(member) {
     label:     member.name,
     note:      member.model && member.model !== '—' ? member.model : '',
     reachable: member.up,
+    state:     member.state,
+    lastSeen:  member.lastSeen,
     gpu:       member.up ? { name: member.gpu, used: vramUsedMb, free: vramTotalMb - vramUsedMb, total: vramTotalMb } : null,
     services:  [],
   }
@@ -375,6 +377,10 @@ function fmtServices(services) {
   return services.map(s => `${s.name} ${s.up ? UP : DOWN}`).join('  ·  ')
 }
 
+function fmtAge(sec) {
+  return sec < 120 ? `${sec}s` : sec < 7200 ? `${Math.round(sec / 60)}m` : `${Math.round(sec / 3600)}h`
+}
+
 function display(results, elapsed) {
   const time = new Date().toTimeString().slice(0, 8)
   const BAR  = '─'.repeat(62)
@@ -384,7 +390,8 @@ function display(results, elapsed) {
   for (const r of results) {
     const label  = r.label.padEnd(10)
     if (!r.reachable) {
-      console.log(`  ${label}  unreachable`)
+      const why = r.state === 'down' ? (r.lastSeen == null ? 'no report' : `silent ${fmtAge(r.lastSeen)}`) : 'unreachable'
+      console.log(`  ${label}  ${why}`)
       continue
     }
 
@@ -398,6 +405,7 @@ function display(results, elapsed) {
     else if (r.note) parts.push(`(${r.note})`)
     else        parts.push(DASH)
 
+    if (r.state === 'stale') parts.push(`⚠ stale ${fmtAge(r.lastSeen)}`)
     console.log(`  ${parts.join('  ')}`)
   }
 
@@ -1211,31 +1219,6 @@ function fleetToPrometheusText(fleetData, skipNode = null) {
  * Start the telemetry serve loop.
  * @param {object} opts
 /**
- * GET /fleet — server-side fan-out to all rig.json boxes' /status.
- * Returns { boxes: [{name, util, vramUsed, vramTotal, temp, model, gpu, up}] }.
- * A down box → up:false, never fails the whole response.
- */
-function httpGetJson(url, timeout = 2000) {
-  return new Promise(resolve => {
-    const { get } = require('node:http')
-    const timer = setTimeout(() => { resolve(null) }, timeout)
-    get(url, { signal: AbortSignal.timeout(timeout) }, res => {
-      clearTimeout(timer)
-      if (res.statusCode !== 200) return resolve(null)
-      let body = ''
-      res.on('data', c => { body += c })
-      res.on('end', () => {
-        try { resolve(JSON.parse(body)) }
-        catch { resolve(null) }
-      })
-    }).on('error', () => {
-      clearTimeout(timer)
-      resolve(null)
-    })
-  })
-}
-
-/**
  * Reduce a /status response's host.gpus (or legacy host.gpu) into one summary
  * for the fleet view — sum VRAM across every GPU, take the max util/temp (the
  * hottest card is what's worth flagging at a glance), not just GPU 0's numbers.
@@ -1253,52 +1236,107 @@ function aggregateGpus(host) {
   return { vramTotal, vramUsed, util, temp, model }
 }
 
-async function getFleet(boxes, opts = {}) {
-  const { baseUrl } = opts
-  // Fan out in parallel: serially, each unreachable box burned its full 2s timeout,
-  // pushing /fleet past the client's 5s budget once two boxes were down.
-  const results = await Promise.all(boxes.filter(box => !box.skip).map(async box => {
-    const boxName = box.label || box.host
-    // Find a reachable address for this box
-    let addr = null
-    if (boxName === LOCAL_HOSTNAME) {
-      addr = baseUrl ? `${baseUrl}/status` : 'http://127.0.0.1:18081/status'
-    } else {
-      // Try box host on port 18081
-      addr = `http://${boxName}:18081/status`
-    }
-    if (!addr) return null
+// ── Push reporting ─────────────────────────────────────────────────────────────
+//
+// Every box's agent POSTs its /status snapshot to the hub's /report on a timer;
+// the hub keeps the last report per box and derives health from *silence*:
+// a box that stops reporting goes stale, then down. No hub→box polling.
 
-    try {
-      const data = await httpGetJson(addr, 2000)
-      if (!data || !data.host) throw new Error('no host data')
+const REPORT_STALE_MS = 45 * 1000       // 3 missed 15s reports
+const REPORT_DOWN_MS  = 5 * 60 * 1000
+const REPORT_MAX_BYTES = 1024 * 1024
 
-      const { vramTotal, vramUsed, util, temp, model: gpuModel } = aggregateGpus(data.host)
+/** Summarize one /status snapshot into a /fleet member. */
+function summarizeStatus(name, data) {
+  const { vramTotal, vramUsed, util, temp, model: gpuModel } = aggregateGpus(data.host || {})
+  let model = '—'
+  for (const svc of (data.services || [])) {
+    const loaded = (svc.models || []).find(m => m.loaded)
+    if (loaded) { model = loaded.name; break }
+  }
+  return {
+    name,
+    util,
+    vramUsed: Math.round(vramUsed * 10) / 10,
+    vramTotal: Math.round(vramTotal * 10) / 10,
+    temp,
+    model,
+    gpu: gpuModel,
+  }
+}
 
-      // Find loaded model from services
-      let model = '—'
-      for (const svc of (data.services || [])) {
-        if (svc.models && svc.models.length > 0) {
-          const loaded = svc.models.find(m => m.loaded)
-          if (loaded) { model = loaded.name; break }
-        }
-      }
+/**
+ * Build the /fleet aggregate from received reports.
+ * @param {Map<string,{snapshot,receivedAt}>} reports — keyed by reporting hostname
+ * @param {Array} boxes — roster (label/host/aliases); reporters off-roster are appended
+ * Returns { boxes: [{name, util, vramUsed, vramTotal, temp, model, gpu, up, state, lastSeen}] }
+ * state: up | stale | down; lastSeen: seconds since last report (null = never).
+ */
+function fleetFromReports(reports, boxes = [], now = Date.now()) {
+  const nameFor = host => {
+    const box = boxes.find(b => !b.skip && [b.label, b.host, ...(b.aliases || [])].includes(host))
+    return box ? (box.label || box.host) : host
+  }
+  const latest = new Map()   // roster name → newest report
+  for (const [host, rep] of reports) {
+    const name = nameFor(host)
+    if (!latest.has(name) || latest.get(name).receivedAt < rep.receivedAt) latest.set(name, rep)
+  }
+  const names = boxes.filter(b => !b.skip).map(b => b.label || b.host)
+  for (const name of [...latest.keys()].sort()) if (!names.includes(name)) names.push(name)
 
-      return {
-        name: boxName,
-        util,
-        vramUsed: Math.round(vramUsed * 10) / 10,
-        vramTotal: Math.round(vramTotal * 10) / 10,
-        temp,
-        model,
-        gpu: gpuModel,
-        up: true,
-      }
-    } catch {
-      return { name: boxName, util: 0, vramUsed: 0, vramTotal: 0, temp: 0, model: '—', gpu: '—', up: false }
-    }
-  }))
-  return { boxes: results.filter(Boolean) }
+  return {
+    boxes: [...new Set(names)].map(name => {
+      const rep = latest.get(name)
+      if (!rep) return { name, util: 0, vramUsed: 0, vramTotal: 0, temp: 0, model: '—', gpu: '—', up: false, state: 'down', lastSeen: null }
+      const age = now - rep.receivedAt
+      const state = age > REPORT_DOWN_MS ? 'down' : age > REPORT_STALE_MS ? 'stale' : 'up'
+      return { ...summarizeStatus(name, rep.snapshot), up: state !== 'down', state, lastSeen: Math.round(age / 1000) }
+    }),
+  }
+}
+
+/** POST a JSON body; resolves true on 2xx, false otherwise. Never throws. */
+function postJson(url, body, timeout = 5000) {
+  return new Promise(resolve => {
+    const payload = JSON.stringify(body)
+    const req = http.request(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+      signal: AbortSignal.timeout(timeout),
+    }, res => { res.resume(); resolve(res.statusCode >= 200 && res.statusCode < 300) })
+    req.on('error', () => resolve(false))
+    req.end(payload)
+  })
+}
+
+/** Read a request body as JSON, capped at REPORT_MAX_BYTES. */
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = ''
+    req.on('data', c => {
+      body += c
+      if (body.length > REPORT_MAX_BYTES) { reject(new Error('report too large')); req.destroy() }
+    })
+    req.on('end', () => { try { resolve(JSON.parse(body)) } catch (e) { reject(e) } })
+    req.on('error', reject)
+  })
+}
+
+/** Is this hub URL ourselves? (Then we record locally instead of POSTing.) */
+function hubIsSelf(hubUrl, aliases = []) {
+  try {
+    const h = new URL(hubUrl).hostname.toLowerCase()
+    return h === LOCAL_HOSTNAME || h === 'localhost' || h.startsWith('127.') || aliases.includes(h)
+  } catch { return false }
+}
+
+/** Prometheus: seconds since each box last reported. */
+function reportAgeToPrometheusText(fleet) {
+  const lines = ['# HELP grim_rig_last_report_seconds Seconds since the box last pushed a report to the hub',
+                 '# TYPE grim_rig_last_report_seconds gauge']
+  for (const b of fleet.boxes) if (b.lastSeen != null) lines.push(`grim_rig_last_report_seconds{node="${b.name}"} ${b.lastSeen}`)
+  return lines.join('\n') + '\n'
 }
 
 /**
@@ -1322,7 +1360,7 @@ function serveStatic(filePath, contentType) {
  * @param {object} opts.boxes — loaded rig.json boxes
  * @returns {object} — { server, stop }
  */
-function serveDashboard({ port = 3003, listen = '0.0.0.0', boxes }) {
+function serveDashboard({ port = 3003, listen = '0.0.0.0', hub = null }) {
   // HTTP server — no poller, no local snapshot
   const server = http.createServer(async (req, res) => {
     if (req.url === '/cluster' && req.method === 'GET') {
@@ -1340,11 +1378,12 @@ function serveDashboard({ port = 3003, listen = '0.0.0.0', boxes }) {
 
     if (req.url === '/fleet' && req.method === 'GET') {
       try {
-        const fleet = await getFleet(boxes)
+        const fleet = hub ? await fetchFleetRemote(hub) : { boxes: [] }
+        if (!fleet) throw new Error(`hub ${hub} unreachable`)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(fleet))
       } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.writeHead(502, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: e.message }))
       }
       return
@@ -1379,7 +1418,7 @@ function serveDashboard({ port = 3003, listen = '0.0.0.0', boxes }) {
  * @param {object} opts.boxes — loaded rig.json boxes
  * @returns {object} — { server, stop }
  */
-function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe = false, probeInterval = 60, nPredict = 16, probeTargets: probeTargetsArg = null }) {
+function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe = false, probeInterval = 60, nPredict = 16, probeTargets: probeTargetsArg = null, hub = null, pushInterval = 15 }) {
   // Scrub X11 env vars so si.graphics() → xrandr fails instantly/silently
   // instead of spamming "X11 connection rejected" on every poll.
   delete process.env.DISPLAY
@@ -1391,12 +1430,29 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
     lastUpdated: null,
   }
 
+  // Last report per box (hub role). Our own snapshot is recorded each poll, so
+  // any agent can answer /fleet; on the hub, the other boxes POST in via /report.
+  const reports = new Map()
+  const selfHub = hub && hubIsSelf(hub, ((boxes || []).find(b => (b.aliases || []).includes(LOCAL_HOSTNAME)) || {}).aliases)
+  const pushTo = hub && !selfHub ? hub.replace(/\/$/, '') + '/report' : null
+  let lastPush = 0
+  let pushFailing = false
+
   // Background poller loop
   let running = true
   const poll = async () => {
     while (running) {
       try {
         snapshot = await buildSnapshot(boxes)
+        reports.set(snapshot.host.hostname, { snapshot, receivedAt: Date.now() })
+        if (pushTo && Date.now() - lastPush >= pushInterval * 1000) {
+          lastPush = Date.now()
+          const ok = await postJson(pushTo, snapshot)
+          if (ok === pushFailing) {   // log transitions only, not every miss
+            process.stderr.write(ok ? `grim rig serve: push to ${pushTo} recovered\n` : `grim rig serve: push to ${pushTo} failing\n`)
+            pushFailing = !ok
+          }
+        }
       } catch (e) {
         // Never crash the server on poll failure
         process.stderr.write(`grim rig serve: poll error: ${e.message}\n`)
@@ -1435,6 +1491,21 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
       return
     }
 
+    if (req.url === '/report' && req.method === 'POST') {
+      try {
+        const report = await readJsonBody(req)
+        const host = report && report.host && String(report.host.hostname || '').toLowerCase()
+        if (!host) throw new Error('report missing host.hostname')
+        reports.set(host, { snapshot: report, receivedAt: Date.now() })
+        res.writeHead(204)
+        res.end()
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: e.message }))
+      }
+      return
+    }
+
     if (req.url === '/hmm' && req.method === 'GET') {
       try {
         const root = path.join(os.homedir(), 'src', 'me')
@@ -1460,9 +1531,9 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
       // Skip the local node in fleet output to avoid duplicates
       let fleetLines = ''
       try {
-        const fleet = await getFleet(boxes)
+        const fleet = fleetFromReports(reports, boxes)
         const localNode = os.hostname().toLowerCase()
-        fleetLines = fleetToPrometheusText(fleet, localNode)
+        fleetLines = fleetToPrometheusText(fleet, localNode) + reportAgeToPrometheusText(fleet)
       } catch { /* fleet unavailable — skip */ }
       const probeLines = probeResults.length ? probeToProm(probeResults) : ''
       res.end(toPrometheusText(snapshot) + fleetLines + probeLines + (hmmLines ? hmmLines + '\n' : ''))
@@ -1484,7 +1555,7 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
 
     if (req.url === '/fleet' && req.method === 'GET') {
       try {
-        const fleet = await getFleet(boxes)
+        const fleet = fleetFromReports(reports, boxes)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(fleet))
       } catch (e) {
@@ -1508,8 +1579,10 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
     console.log(`  /hmm     — pact project statuses (JSON)`)
     console.log(`  /metrics — Prometheus text`)
     console.log(`  /cluster — instrument cluster (HTML)`)
-    console.log(`  /fleet   — aggregate fleet status (JSON)`)
+    console.log(`  /fleet   — aggregate fleet status from pushed reports (JSON)`)
+    console.log(`  /report  — POST: boxes push their /status snapshot here`)
     console.log(`  poll interval: ${interval}s`)
+    console.log(pushTo ? `  push: ${pushTo} every ${pushInterval}s` : `  push: off (${selfHub ? 'this box is the hub' : 'no hub resolved'})`)
     if (probe && probeTargets.length > 0) {
       console.log(`  probe: ${probeTargets.length} llama box(es) every ${probeInterval}s → gen_llama_probe_*`)
     } else if (probe) {
@@ -1525,10 +1598,11 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
     },
     // Expose snapshot for testing
     getSnapshot() { return snapshot },
+    reports,
   }
 }
 
-module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, getFleet, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
+module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, fleetFromReports, summarizeStatus, hubIsSelf, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
 
 // ── History (Prometheus query_range) ──────────────────────────────────────────
 
@@ -1749,7 +1823,7 @@ async function main() {
          grim rig up <service> [--box <name>]
          grim rig down <service> [--box <name>]
          grim rig history <host> [--last 10m | --from <ts> --to <ts>] [--metrics cpu,ram,gpu,vram] [--json]
-         grim rig serve [--port 18081] [--interval 5] [--listen 127.0.0.1]
+         grim rig serve [--port 18081] [--interval 5] [--push-interval 15] [--listen 127.0.0.1]
          grim rig serve --probe [--probe-interval 60] [-n 16]   Stream llama tps to /metrics
          grim rig serve --dashboard [--port 3003] [--listen 0.0.0.0]
          grim rig probe [host…] [--prom] [--watch [--interval 3]] [-n 16] [--no-probe]
@@ -1770,6 +1844,7 @@ async function main() {
     --json         Machine-readable status output
     --port <n>     HTTP port for serve (default: 18081) or --dashboard (default: 3003)
     --interval <s> Poll interval in seconds for serve (default: 5)
+    --push-interval <s>  serve: push this box's snapshot to the rig hub's /report (default: 15)
     --listen <addr> Bind address for serve (default: 127.0.0.1) or --dashboard (default: 0.0.0.0)
     --dashboard    Dashboard mode: no poller, only /cluster + /fleet
     --last <dur>   Time window for history (default: 10m; e.g. 10m, 2h, 1d)
@@ -1843,7 +1918,7 @@ async function main() {
     if (args.dashboard) {
       const port    = parseInt(args.port, 10) || 3003
       const listen  = args.listen || '0.0.0.0'
-      serveDashboard({ port, listen, boxes })
+      serveDashboard({ port, listen, hub: resolveRigHub() })
       return
     }
     const port    = parseInt(args.port, 10) || 18081
@@ -1854,7 +1929,8 @@ async function main() {
     const probeInterval = parseInt(args['probe-interval'], 10) || 60
     const nPredict = Number(args.predict) > 0 ? Number(args.predict) : 16
     const probeTargets = args._.slice(1)   // explicit hosts override roster enumeration
-    serve({ port, interval, listen, boxes, probe, probeInterval, nPredict, probeTargets })
+    const pushInterval = parseInt(args['push-interval'], 10) || 15
+    serve({ port, interval, listen, boxes, probe, probeInterval, nPredict, probeTargets, hub: resolveRigHub(), pushInterval })
     return
   }
 

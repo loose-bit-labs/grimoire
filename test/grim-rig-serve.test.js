@@ -467,75 +467,100 @@ describe('aggregateGpus()', () => {
   })
 })
 
-describe('getFleet()', () => {
-  let fleetServer
-  let fleetBaseUrl // ephemeral URL for the test server
+// ── push reporting ───────────────────────────────────────────────────────────
+// The hub never polls boxes. Each box pushes its snapshot; the hub judges health
+// from silence. These tests pin that contract: a box that stops reporting must
+// turn stale, then down — that's the whole point of the push design.
 
-  beforeEach(async () => {
-    const hostname = os.hostname().toLowerCase()
-    const { server, stop, getSnapshot } = rig.serve({
-      port: 0,                       // ephemeral — never collide (EADDRINUSE hang)
-      interval: 1,
-      listen: '127.0.0.1',
-      boxes: [{ host: hostname, label: hostname, aliases: [hostname], services: [] }],
+describe('fleetFromReports()', () => {
+  const snap = host => ({ host: { hostname: host, gpus: [{ model: 'P40', vramTotalMb: 24576, vramUsedMb: 12288, gpuPercent: 30, tempC: 50 }] }, services: [] })
+  const roster = [{ host: 'aid', label: 'aid', aliases: ['aid', 'p40'] }, { host: 'chonko', label: 'chonko', aliases: ['chonko'] }]
+
+  it('derives up / stale / down from time since last report', () => {
+    const now = 1_000_000_000
+    const reports = new Map([
+      ['aid',    { snapshot: snap('aid'),    receivedAt: now - 10 * 1000 }],
+      ['chonko', { snapshot: snap('chonko'), receivedAt: now - 60 * 1000 }],
+      ['vier',   { snapshot: snap('vier'),   receivedAt: now - 10 * 60 * 1000 }],
+    ])
+    const { boxes } = rig.fleetFromReports(reports, roster, now)
+    const by = Object.fromEntries(boxes.map(b => [b.name, b]))
+    assert.strictEqual(by.aid.state, 'up')
+    assert.strictEqual(by.aid.vramTotal, 24)
+    assert.strictEqual(by.chonko.state, 'stale', '60s silent is stale, not yet down')
+    assert.strictEqual(by.chonko.up, true, 'stale still shows its last numbers')
+    assert.strictEqual(by.vier.state, 'down', '10m silent is down')
+    assert.strictEqual(by.vier.up, false)
+    assert.strictEqual(by.vier.lastSeen, 600)
+  })
+
+  it('a roster box that never reported is down with lastSeen null', () => {
+    const { boxes } = rig.fleetFromReports(new Map(), roster)
+    assert.deepStrictEqual(boxes.map(b => [b.name, b.state, b.lastSeen]), [['aid', 'down', null], ['chonko', 'down', null]])
+  })
+
+  it('maps a report from an alias hostname onto its roster name (no duplicate row)', () => {
+    const reports = new Map([['p40', { snapshot: snap('p40'), receivedAt: Date.now() }]])
+    const { boxes } = rig.fleetFromReports(reports, roster)
+    assert.deepStrictEqual(boxes.map(b => b.name), ['aid', 'chonko'])
+    assert.strictEqual(boxes[0].state, 'up')
+  })
+
+  it('off-roster reporters still appear — a new box shows up by pushing', () => {
+    const reports = new Map([['blip', { snapshot: snap('blip'), receivedAt: Date.now() }]])
+    const { boxes } = rig.fleetFromReports(reports, roster)
+    assert.deepStrictEqual(boxes.map(b => b.name), ['aid', 'chonko', 'blip'])
+  })
+})
+
+describe('hubIsSelf()', () => {
+  it('recognizes our own hostname, loopback and aliases; not other boxes', () => {
+    assert.strictEqual(rig.hubIsSelf(`http://${os.hostname().toLowerCase()}:18081`), true)
+    assert.strictEqual(rig.hubIsSelf('http://127.0.0.1:18081'), true)
+    assert.strictEqual(rig.hubIsSelf('http://192.0.2.7:18081', ['192.0.2.7']), true)
+    assert.strictEqual(rig.hubIsSelf('http://192.0.2.8:18081'), false)
+  })
+})
+
+describe('push end-to-end: box agent → hub /report → hub /fleet', () => {
+  const agents = []
+  afterEach(async () => { while (agents.length) await agents.pop().stop() })
+
+  it('a box POSTs its snapshot and the hub lists it as up', async () => {
+    const hub = rig.serve({ port: 0, interval: 60, listen: '127.0.0.1', boxes: [] })
+    agents.push(hub)
+    await new Promise(r => hub.server.once('listening', r))
+    const hubUrl = `http://127.0.0.1:${hub.server.address().port}`
+
+    // Simulate a remote box's report (the box agent itself would need a non-loopback hub URL)
+    const remote = { host: { hostname: 'farbox', gpus: [] }, services: [], lastUpdated: new Date().toISOString() }
+    const post = await new Promise((resolve, reject) => {
+      const req = http.request(`${hubUrl}/report`, { method: 'POST', headers: { 'Content-Type': 'application/json' } }, res => { res.resume(); resolve(res.statusCode) })
+      req.on('error', reject)
+      req.end(JSON.stringify(remote))
     })
-    await new Promise(r => server.once('listening', r))
-    fleetBaseUrl = `http://127.0.0.1:${server.address().port}`
-    // Wait for first poll to populate real GPU/mem data (buildSnapshot calls si.graphics, rocm-smi, etc. — can take ~6s)
-    // Poll getSnapshot until lastUpdated is set rather than guessing a fixed delay
-    for (let i = 0; i < 30; i++) {
-      if (getSnapshot().lastUpdated) break
-      await new Promise(r => setTimeout(r, 500))
-    }
-    fleetServer = { server, stop }
+    assert.strictEqual(post, 204)
+
+    const fleet = JSON.parse((await httpGet(`${hubUrl}/fleet`)).body)
+    const far = fleet.boxes.find(b => b.name === 'farbox')
+    assert.ok(far, 'pushed box should appear in /fleet')
+    assert.strictEqual(far.state, 'up')
+
+    const metrics = (await httpGet(`${hubUrl}/metrics`)).body
+    assert.match(metrics, /grim_rig_last_report_seconds\{node="farbox"\} \d+/)
   })
 
-  afterEach(async () => {
-    if (fleetServer) await fleetServer.stop()
-  })
-
-  it('returns correct shape with down boxes', async () => {
-    const boxes = [{
-      host: 'nowhere',
-      label: 'nowhere',
-      aliases: ['nowhere'],
-      services: [],
-    }]
-    const fleet = await rig.getFleet(boxes)
-    assert.ok(fleet.boxes)
-    assert.ok(Array.isArray(fleet.boxes))
-    assert.strictEqual(fleet.boxes.length, 1)
-    assert.strictEqual(fleet.boxes[0].name, 'nowhere')
-    assert.strictEqual(fleet.boxes[0].up, false)
-  })
-
-  it('returns up:true with real data for local box', async () => {
-    const hostname = os.hostname().toLowerCase()
-    const boxes = [{
-      host: hostname,
-      label: hostname,
-      aliases: [hostname],
-      services: [],
-    }, {
-      host: 'nonexistent',
-      label: 'nonexistent',
-      aliases: ['nonexistent'],
-      services: [],
-    }]
-    // Pass baseUrl so getFleet hits the ephemeral test server, not a hardcoded port
-    const fleet = await rig.getFleet(boxes, { baseUrl: fleetBaseUrl })
-    assert.ok(fleet.boxes)
-
-    // Local box should be up (agent running on ephemeral test server)
-    const local = fleet.boxes.find(b => b.name === hostname)
-    assert.ok(local, 'local box should be in fleet')
-    assert.strictEqual(local.up, true, 'local box should be up')
-    assert.ok(local.vramTotal > 0, 'should have real VRAM total')
-
-    // Nonexistent box should be down
-    const remote = fleet.boxes.find(b => b.name === 'nonexistent')
-    assert.ok(remote, 'nonexistent box should be in fleet')
-    assert.strictEqual(remote.up, false, 'nonexistent box should be down')
+  it('rejects a report with no host.hostname (400) and records nothing', async () => {
+    const hub = rig.serve({ port: 0, interval: 60, listen: '127.0.0.1', boxes: [] })
+    agents.push(hub)
+    await new Promise(r => hub.server.once('listening', r))
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request(`http://127.0.0.1:${hub.server.address().port}/report`, { method: 'POST' }, res => { res.resume(); resolve(res.statusCode) })
+      req.on('error', reject)
+      req.end('{"services":[]}')
+    })
+    assert.strictEqual(status, 400)
+    assert.ok(![...hub.reports.keys()].includes(''), 'nothing recorded under an empty name')
   })
 })
 
