@@ -52,6 +52,13 @@ lab** — all targets derive from config. Central Prometheus+Grafana lands as a 
 script with generated scrape targets (phase 13). **Deferred, do not build:** ComfyUI
 custom node, Loki, remote_write, connection-level client tracking.
 
+**Amended 2026-12-15 (user direction) — fleet health is push, not pull.** Each box's
+`grim rig serve` POSTs its `/status` snapshot to the rig hub's `/report` every 15s;
+the hub derives health from silence (up <45s, stale 45s–5m, down >5m/never) and
+serves `/fleet` from those reports — no hub→box polling. Exported as
+`grim_rig_last_report_seconds{node}`. Prometheus per-box `/metrics` scraping is
+unchanged. `remote_write` stays deferred. Shipped `dc59bc4`.
+
 ## Ruling on port numbers (2026-07-24)
 
 **Grimoire-authored services use mirror (palindrome) ports; third-party services keep
