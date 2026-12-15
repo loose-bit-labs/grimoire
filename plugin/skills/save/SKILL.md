@@ -27,7 +27,7 @@ Optional summary hint: $ARGUMENTS
 
 4. **Commit & push check** — follow the procedure below *before* saving, so the summary can record what landed (commit hashes) or what was left uncommitted (put that in next steps).
 
-5. Call `mcp__grimoire__session_save` with the full summary object
+5. Call `mcp__grimoire__session_save` with the full summary object. If this conversation already saved (or started) a session, pass its `@id` as `sessionId` so the save updates that record. Otherwise omit `sessionId`, and a new session is created. Never pass the ID of an interrupted session from the briefing unless this conversation is resuming that work.
 
 6. Post a brief thought to the noise floor via `mcp__grimoire__noise_floor_think`:
    - type: "decision"

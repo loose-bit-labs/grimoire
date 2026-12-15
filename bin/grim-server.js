@@ -937,11 +937,12 @@ const MCP_TOOLS = [
   },
   {
     name: 'session_save',
-    description: 'Save and close the current session with a summary of what happened.',
+    description: 'Save and close a session with a summary of what happened. Pass sessionId (an @id, name or topic) to save into that session; without it, or if it does not resolve, a new session is created. It never adopts another conversation\'s open session.',
     inputSchema: {
       type: 'object',
       required: ['summary'],
       properties: {
+        sessionId: { type: 'string', description: 'Session @id, name or topic to save into. Omit to create a new session.' },
         topic:     { type: 'string' },
         summary:   { type: 'string' },
         learned:   { type: 'array', items: { type: 'string' } },
