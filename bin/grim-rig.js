@@ -1255,9 +1255,9 @@ function aggregateGpus(host) {
 
 async function getFleet(boxes, opts = {}) {
   const { baseUrl } = opts
-  const results = []
-  for (const box of boxes) {
-    if (box.skip) continue
+  // Fan out in parallel: serially, each unreachable box burned its full 2s timeout,
+  // pushing /fleet past the client's 5s budget once two boxes were down.
+  const results = await Promise.all(boxes.filter(box => !box.skip).map(async box => {
     const boxName = box.label || box.host
     // Find a reachable address for this box
     let addr = null
@@ -1267,7 +1267,7 @@ async function getFleet(boxes, opts = {}) {
       // Try box host on port 18081
       addr = `http://${boxName}:18081/status`
     }
-    if (!addr) continue
+    if (!addr) return null
 
     try {
       const data = await httpGetJson(addr, 2000)
@@ -1284,7 +1284,7 @@ async function getFleet(boxes, opts = {}) {
         }
       }
 
-      results.push({
+      return {
         name: boxName,
         util,
         vramUsed: Math.round(vramUsed * 10) / 10,
@@ -1293,12 +1293,12 @@ async function getFleet(boxes, opts = {}) {
         model,
         gpu: gpuModel,
         up: true,
-      })
+      }
     } catch {
-      results.push({ name: boxName, util: 0, vramUsed: 0, vramTotal: 0, temp: 0, model: '—', gpu: '—', up: false })
+      return { name: boxName, util: 0, vramUsed: 0, vramTotal: 0, temp: 0, model: '—', gpu: '—', up: false }
     }
-  }
-  return { boxes: results }
+  }))
+  return { boxes: results.filter(Boolean) }
 }
 
 /**
