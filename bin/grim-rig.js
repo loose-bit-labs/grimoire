@@ -1130,9 +1130,11 @@ function toPrometheusText(snapshot) {
   const gpuSeries = h.gpus && h.gpus.length > 0 ? h.gpus : (h.gpu ? [{ ...h.gpu, index: 0 }] : [])
   for (const g of gpuSeries) {
     const label = h.gpus && h.gpus.length > 0 ? `,gpu="${g.index}"` : ''
-    lines.push(`# HELP gen_gpu_vram_total_mb Total GPU VRAM in megabytes`)
-    lines.push(`# TYPE gen_gpu_vram_total_mb gauge`)
-    lines.push(`gen_gpu_vram_total_mb{node="${node}"${label}} ${g.vramTotalMb}`)
+    if (g.vramTotalMb != null) {
+      lines.push(`# HELP gen_gpu_vram_total_mb Total GPU VRAM in megabytes`)
+      lines.push(`# TYPE gen_gpu_vram_total_mb gauge`)
+      lines.push(`gen_gpu_vram_total_mb{node="${node}"${label}} ${g.vramTotalMb}`)
+    }
 
     if (g.vramUsedMb != null) {
       lines.push(`# HELP gen_gpu_vram_used_mb Used GPU VRAM in megabytes`)

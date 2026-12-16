@@ -110,6 +110,19 @@ describe('toPrometheusText()', () => {
     assert.ok(text.includes('gen_gpu_temp_c{node="gpu-box"} 48'))
   })
 
+  it('omits gen_gpu_vram_total_mb when VRAM is unreadable — a literal null poisons the whole scrape', () => {
+    // tachi/tbona/plink showed "down" in Prometheus while reachable: one unparseable
+    // sample fails the entire target, not just that series.
+    const text = rig.toPrometheusText({
+      host: { hostname: 'amd-box', cpuPercent: 1, memUsedMb: 1, memTotalMb: 2, diskUsedPercent: 1,
+              gpu: { vendor: 'AMD', model: 'V620', vramTotalMb: null, vramUsedMb: null, gpuPercent: 5, tempC: null } },
+      services: [], lastUpdated: null,
+    })
+    assert.ok(!/\bnull\b|\bundefined\b|NaN/.test(text), 'every sample value must parse as a float')
+    assert.ok(!text.includes('gen_gpu_vram_total_mb'))
+    assert.ok(text.includes('gen_gpu_util_percent{node="amd-box"} 5'), 'readable GPU metrics still emitted')
+  })
+
   it('includes service metrics with up/down and models', () => {
     const snapshot = {
       host: {
