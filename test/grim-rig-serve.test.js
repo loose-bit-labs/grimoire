@@ -123,6 +123,22 @@ describe('toPrometheusText()', () => {
     assert.ok(text.includes('gen_gpu_util_percent{node="amd-box"} 5'), 'readable GPU metrics still emitted')
   })
 
+  it('multi-GPU box: one HELP/TYPE per metric family with its samples contiguous', () => {
+    // Strict exposition parsers reject a second TYPE line for the same family
+    // (chonko/tbona have 2 GPUs each).
+    const text = rig.toPrometheusText({
+      host: { hostname: 'duo', cpuPercent: 1, memUsedMb: 1, memTotalMb: 2, diskUsedPercent: 1,
+              gpus: [{ index: 0, vramTotalMb: 24576, vramUsedMb: 100, gpuPercent: 10, tempC: 40 },
+                     { index: 1, vramTotalMb: 24576, vramUsedMb: 200, gpuPercent: 20, tempC: 41 }] },
+      services: [], lastUpdated: null,
+    })
+    const lines = text.split('\n')
+    const types = lines.filter(l => l.startsWith('# TYPE gen_gpu_')).map(l => l.split(' ')[2])
+    assert.deepStrictEqual(types, [...new Set(types)], 'no duplicate TYPE lines')
+    const i = lines.indexOf('gen_gpu_vram_used_mb{node="duo",gpu="0"} 100')
+    assert.strictEqual(lines[i + 1], 'gen_gpu_vram_used_mb{node="duo",gpu="1"} 200', 'family samples are contiguous')
+  })
+
   it('includes service metrics with up/down and models', () => {
     const snapshot = {
       host: {

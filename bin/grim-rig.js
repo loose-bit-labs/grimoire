@@ -1128,31 +1128,20 @@ function toPrometheusText(snapshot) {
   // GPU metrics — one series per GPU with {gpu="N"} label
   // Backward compat: if gpus array is absent but gpu alias exists, emit unlabeled
   const gpuSeries = h.gpus && h.gpus.length > 0 ? h.gpus : (h.gpu ? [{ ...h.gpu, index: 0 }] : [])
-  for (const g of gpuSeries) {
-    const label = h.gpus && h.gpus.length > 0 ? `,gpu="${g.index}"` : ''
-    if (g.vramTotalMb != null) {
-      lines.push(`# HELP gen_gpu_vram_total_mb Total GPU VRAM in megabytes`)
-      lines.push(`# TYPE gen_gpu_vram_total_mb gauge`)
-      lines.push(`gen_gpu_vram_total_mb{node="${node}"${label}} ${g.vramTotalMb}`)
-    }
-
-    if (g.vramUsedMb != null) {
-      lines.push(`# HELP gen_gpu_vram_used_mb Used GPU VRAM in megabytes`)
-      lines.push(`# TYPE gen_gpu_vram_used_mb gauge`)
-      lines.push(`gen_gpu_vram_used_mb{node="${node}"${label}} ${g.vramUsedMb}`)
-    }
-
-    if (g.gpuPercent != null) {
-      lines.push(`# HELP gen_gpu_util_percent GPU utilization percentage`)
-      lines.push(`# TYPE gen_gpu_util_percent gauge`)
-      lines.push(`gen_gpu_util_percent{node="${node}"${label}} ${g.gpuPercent}`)
-    }
-
-    if (g.tempC != null) {
-      lines.push(`# HELP gen_gpu_temp_c GPU temperature in Celsius`)
-      lines.push(`# TYPE gen_gpu_temp_c gauge`)
-      lines.push(`gen_gpu_temp_c{node="${node}"${label}} ${g.tempC}`)
-    }
+  // Metric-major: one HELP/TYPE per family, its samples contiguous (exposition-format
+  // rule — per-GPU headers made multi-GPU boxes emit duplicate TYPE lines).
+  const gpuLabel = g => h.gpus && h.gpus.length > 0 ? `,gpu="${g.index}"` : ''
+  for (const [metric, field, help] of [
+    ['gen_gpu_vram_total_mb', 'vramTotalMb', 'Total GPU VRAM in megabytes'],
+    ['gen_gpu_vram_used_mb', 'vramUsedMb', 'Used GPU VRAM in megabytes'],
+    ['gen_gpu_util_percent', 'gpuPercent', 'GPU utilization percentage'],
+    ['gen_gpu_temp_c', 'tempC', 'GPU temperature in Celsius'],
+  ]) {
+    const have = gpuSeries.filter(g => g[field] != null)  // a null sample poisons the whole scrape
+    if (!have.length) continue
+    lines.push(`# HELP ${metric} ${help}`)
+    lines.push(`# TYPE ${metric} gauge`)
+    for (const g of have) lines.push(`${metric}{node="${node}"${gpuLabel(g)}} ${g[field]}`)
   }
 
   // Service metrics
