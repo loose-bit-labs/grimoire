@@ -13,8 +13,9 @@ front-ends only submit and get a terminal outcome back.
 
 ## Arguments
 
+- `"status [-n N | --all]"` — **start here.** `grim research` (bare), `grim research list` or `grim research status`: counts, last-dive + 24h/7d throughput, an always-present pending section (in-flight first, ⚠ if anything waited >1h → check `grim-research-drain.timer`), and recent results with entity id / error
 - `"submit <url> [--reply-target <json>]"` — enqueue a drop
-- `"list [--status <pending|researched|failed>]"` — inspect the queue (shows 👍👎🔄❌ feedback counts per entry)
+- `"list [--status <pending|researched|failed>]"` — raw one-line-per-entry dump (`grim research queue list`; shows 👍👎🔄❌ feedback counts per entry)
 - `"queue feedback <entryId> <thumbsup|thumbsdown|followup|ignore> [--comment <text>]"` — rate a research result (FR-5, phase 105)
 - `"drain [--once]"` — run the serial worker on one entry
 - `"drain --batch [--batch-max N] [--batch-window N]"` — batch drain: process multiple pending entries (up to N, default 5) submitted within the window (default 120s) in one pass
@@ -23,6 +24,7 @@ front-ends only submit and get a terminal outcome back.
 
 1. Run on the **KB host** (the queue is file state under `<GRIMOIRE_ROOT>/research-queue/`):
    ```bash
+   grim research [-n N | --all]          # status view (default)
    grim research queue submit <url> [--reply-target '{"kind":"discord-dm","channelId":"…","userId":"…"}']
    grim research queue list [--status pending|researched|failed]
    grim research queue drain [--once]
