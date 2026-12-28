@@ -332,3 +332,72 @@ describe('claimBatch — multiple entries in one claim', () => {
     assert.strictEqual(batch[0].drop, 'https://example.com/w0')
   })
 })
+
+// ── Status view (`grim research` default) ────────────────────────────────────
+//
+// WHY: `grim research` used to print usage and `queue list` dumped one flat
+// line per entry. A stalled drain or a backlog went unnoticed for weeks. The
+// status view must surface what's stuck first (in flight, waiting + age)
+// before what came out, and say why a dive failed.
+
+describe('formatQueueStatus — the default `grim research` view', () => {
+  const now = Date.parse('2026-12-28T12:00:00Z')
+  const iso = h => new Date(now - h * 3600e3).toISOString()
+  const entries = [
+    { id: 'aaaaaaaaaaaa', drop: 'https://example.com/old-wait', status: 'pending', submittedAt: iso(5) },
+    { id: 'bbbbbbbbbbbb', drop: 'https://example.com/running',  status: 'pending', submittedAt: iso(1), startedAt: iso(0.1) },
+    { id: 'cccccccccccc', drop: 'https://example.com/done',     status: 'researched', submittedAt: iso(30), startedAt: iso(2.1), finishedAt: iso(2),
+      result: { digest: 'a fine cut', entityId: 'system_done', acquisitionFailed: false } },
+    { id: 'dddddddddddd', drop: 'https://example.com/broke',    status: 'failed', submittedAt: iso(50), startedAt: iso(48.2), finishedAt: iso(48),
+      error: 'clone timed out' },
+    { id: 'eeeeeeeeeeee', drop: 'https://example.com/cold',     status: 'researched', submittedAt: iso(200), startedAt: iso(199), finishedAt: iso(199),
+      result: { digest: null, entityId: null, acquisitionFailed: true } },
+  ]
+
+  it('summarises counts, separating in-flight from waiting and cold from researched', () => {
+    const out = rig.formatQueueStatus(entries, { now })
+    assert.match(out, /5 total · 2 pending \(1 in flight\) · 2 researched \(1 cold\) · 1 failed/)
+    assert.match(out, /last dive 2h ago · 1 in 24h · 2 in 7d/)
+  })
+
+  it('flags a waiting entry older than an hour — the drain may be down', () => {
+    const out = rig.formatQueueStatus(entries, { now })
+    assert.match(out, /oldest pending: 5h\s+⚠ is the drain timer running\?/)
+  })
+
+  it('lists pending (in-flight first) before processed, and shows entity / error per result', () => {
+    const out = rig.formatQueueStatus(entries, { now })
+    assert.ok(out.indexOf('⏳ pending (2') < out.indexOf('⚙ bbbbbbbbbbbb'))
+    assert.ok(out.indexOf('⚙ bbbbbbbbbbbb') < out.indexOf('· aaaaaaaaaaaa'))
+    assert.ok(out.indexOf('· aaaaaaaaaaaa') < out.indexOf('processed'))
+    assert.match(out, /→ system_done\s+a fine cut/)
+    assert.match(out, /error: clone timed out/)
+    assert.match(out, /❄ eeeeeeeeeeee/)
+  })
+
+  it('caps processed rows at `recent` and says how to see the rest', () => {
+    const out = rig.formatQueueStatus(entries, { now, recent: 1 })
+    assert.match(out, /processed \(1 of 3, newest first\)/)
+    assert.match(out, /… 2 more/)
+    assert.doesNotMatch(out, /example\.com\/broke/)
+  })
+
+  it('pending always shows, even when nothing is pending', () => {
+    const out = rig.formatQueueStatus(entries.filter(e => e.status !== 'pending'), { now })
+    assert.match(out, /⏳ pending \(0\)\n  \(none — the drain is caught up\)/)
+  })
+
+  it('an empty queue says how to add one', () => {
+    assert.match(rig.formatQueueStatus([], { now }), /queue is empty/)
+  })
+})
+
+describe('`grim research` with no args prints status, not usage', () => {
+  it('exits 0 and prints the summary line', async () => {
+    const root = mktmp()
+    await RQ.submit(root, { drop: 'https://example.com/cli-status' })
+    const out = execFileSync(process.execPath, [path.join(__dirname, '../bin/grim-research.js')],
+      { env: { ...process.env, GRIMOIRE_ROOT: root }, encoding: 'utf8' })
+    assert.match(out, /research queue — 1 total · 1 pending/)
+  })
+})

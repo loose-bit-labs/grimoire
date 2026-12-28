@@ -412,6 +412,7 @@ module.exports = {
   fetchPaper, parseArxivId,
   httpGet, stubJudgment, MAX_BODY_BYTES, MAX_REDIRECTS,
   drainQueue, drainQueueBatch,
+  formatQueueStatus,
 }
 
 // ── Acquire ───────────────────────────────────────────────────────────────────
@@ -934,6 +935,100 @@ async function drainQueueBatch(root, { max = 5, batchWindow = 120000, research =
   return { processed: batch.length, batch: results, combinedDigest }
 }
 
+// ── Status view (`grim research` / `grim research list`) ─────────────────────
+
+const STATUS_RECENT_DEFAULT = 15
+
+function ago(iso, now) {
+  const t = Date.parse(iso)
+  if (!Number.isFinite(t)) return '?'
+  const s = Math.max(0, Math.round((now - t) / 1000))
+  if (s < 90) return `${s}s`
+  if (s < 90 * 60) return `${Math.round(s / 60)}m`
+  if (s < 36 * 3600) return `${Math.round(s / 3600)}h`
+  return `${Math.round(s / 86400)}d`
+}
+
+function clip(s, n) {
+  s = String(s ?? '').replace(/\s+/g, ' ').trim()
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s
+}
+
+function shortDrop(drop) {
+  return clip(String(drop).replace(/^https?:\/\/(www\.)?/, ''), 60)
+}
+
+/**
+ * Render the research queue as a status report. Pure: entries + clock in,
+ * lines out. Answers "is anything stuck, what's coming, what came out".
+ */
+function formatQueueStatus(entries, { now = Date.now(), recent = STATUS_RECENT_DEFAULT } = {}) {
+  const lines = []
+  const pending    = entries.filter(e => e.status === 'pending')
+  const inFlight   = pending.filter(e => e.startedAt)
+  const waiting    = pending.filter(e => !e.startedAt)
+  const terminal   = entries.filter(e => e.status === 'researched' || e.status === 'failed')
+    .sort((a, b) => String(b.finishedAt || '').localeCompare(String(a.finishedAt || '')))
+  const failed     = terminal.filter(e => e.status === 'failed')
+  const cold       = terminal.filter(e => e.status === 'researched' && e.result?.acquisitionFailed)
+  const within = ms => terminal.filter(e => now - Date.parse(e.finishedAt) <= ms).length
+
+  lines.push(`🔬 research queue — ${entries.length} total · ${pending.length} pending (${inFlight.length} in flight) · ` +
+    `${terminal.length - failed.length} researched (${cold.length} cold) · ${failed.length} failed`)
+  if (terminal.length) {
+    lines.push(`   last dive ${ago(terminal[0].finishedAt, now)} ago · ${within(864e5)} in 24h · ${within(7 * 864e5)} in 7d`)
+  }
+  if (waiting.length) {
+    const oldest = waiting.reduce((a, b) => (a.submittedAt < b.submittedAt ? a : b))
+    lines.push(`   oldest pending: ${ago(oldest.submittedAt, now)}${now - Date.parse(oldest.submittedAt) > 3600e3 ? '  ⚠ is the drain timer running?' : ''}`)
+  }
+
+  // Pending always gets a section — "nothing pending" is an answer too.
+  lines.push('', `⏳ pending (${pending.length}${pending.length ? ', oldest first' : ''})`)
+  if (!pending.length) lines.push('  (none — the drain is caught up)')
+  for (const e of inFlight) {
+    lines.push(`  ⚙ ${e.id}  ${ago(e.submittedAt, now).padStart(4)} ago  ${shortDrop(e.drop)}  — diving, started ${ago(e.startedAt, now)} ago`)
+  }
+  const sorted = [...waiting].sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt)))
+  for (const e of sorted) lines.push(`  · ${e.id}  ${ago(e.submittedAt, now).padStart(4)} ago  ${shortDrop(e.drop)}`)
+
+  const shown = recent === Infinity ? terminal : terminal.slice(0, recent)
+  if (shown.length) {
+    lines.push('', `📜 processed (${shown.length} of ${terminal.length}, newest first)`)
+    for (const e of shown) {
+      const icon = e.status === 'failed' ? '✗' : (e.result?.acquisitionFailed ? '❄' : '✓')
+      const took = e.startedAt && e.finishedAt ? ` ${ago(e.startedAt, Date.parse(e.finishedAt))}` : ''
+      lines.push(`  ${icon} ${e.id}  ${ago(e.finishedAt, now).padStart(4)} ago${took.padStart(5)}  ${shortDrop(e.drop)}`)
+      const detail = e.status === 'failed'
+        ? `error: ${clip(e.error || 'unknown', 110)}`
+        : [e.result?.entityId && `→ ${e.result.entityId}`, e.result?.deduped && '(dedup)', clip(e.result?.digest, 90)]
+          .filter(Boolean).join('  ')
+      if (detail) lines.push(`      ${detail}`)
+    }
+    if (shown.length < terminal.length) lines.push(`  … ${terminal.length - shown.length} more — \`grim research list --all\` or \`-n N\``)
+  }
+  if (!entries.length) lines.push('', '(queue is empty — `grim research queue submit <url>` to add one)')
+  return lines.join('\n')
+}
+
+function printResearchUsage(out = console.error) {
+  out('Usage: grim research [list|status] [-n N | --all]      queue status (default)')
+  out('       grim research <drop> [--json] [--dry-run] [--project <id>] [--timeout <ms>]')
+  out('         drop: a URL, a Reddit link, or a bare term to research now')
+  out('       grim research queue <submit|list|drain|feedback>  durable dive queue (raw)')
+}
+
+function runStatusCli(args) {
+  const root = process.env.GRIMOIRE_ROOT
+  if (!root) {
+    console.error('grim research: queue status needs GRIMOIRE_ROOT (run on the KB host)\n')
+    printResearchUsage()
+    process.exit(1)
+  }
+  const recent = args.all ? Infinity : (Number(args.n) > 0 ? Number(args.n) : STATUS_RECENT_DEFAULT)
+  console.log(formatQueueStatus(rq.list(root), { recent }))
+}
+
 function runQueueCli(args) {
   // The queue is file state on the KB host — GRIMOIRE_ROOT is required.
   // Remote submit is a server route (phase 85 / follow-up), not this path.
@@ -1028,9 +1123,9 @@ if (require.main === module) {
   // grim.js dispatcher passes cmd as argv[2]; skip it if present
   const argvStart = (process.argv[2] === 'research') ? 3 : 2
   const args = minimist(process.argv.slice(argvStart), {
-    string: ['project', 'timeout', 'reply-target', 'status'],
-    boolean: ['json', 'dry-run', 'feature', 'once', 'batch'],
-    alias: { j: 'json', d: 'dry-run', p: 'project', t: 'timeout', f: 'feature' },
+    string: ['project', 'timeout', 'reply-target', 'status', 'n'],
+    boolean: ['json', 'dry-run', 'feature', 'once', 'batch', 'all', 'help'],
+    alias: { j: 'json', d: 'dry-run', p: 'project', t: 'timeout', f: 'feature', h: 'help' },
     unknown: [() => true], // allow positional args
   })
 
@@ -1039,13 +1134,17 @@ if (require.main === module) {
     return
   }
 
-  const drop = args._[0]
-  if (!drop) {
-    console.error('Usage: grim research <drop> [--json] [--dry-run] [--project <id>] [--timeout <ms>]')
-    console.error('  drop: a URL, a Reddit link, or a bare term to research')
-    console.error('  grim research queue <submit|list|drain> — durable dive queue (phase 84)')
-    process.exit(1)
+  if (args.help || args._[0] === 'help') {
+    printResearchUsage(console.log)
+    return
   }
+  // Bare `grim research` (or `list` / `status`) → queue status, not usage.
+  if (args._.length === 0 || args._[0] === 'list' || args._[0] === 'status') {
+    runStatusCli(args)
+    return
+  }
+
+  const drop = args._[0]
 
   researchDrop(drop, {
     json: args.json,
