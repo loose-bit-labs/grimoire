@@ -1,0 +1,82 @@
+--- Starting Parallel Benchmark (6 streams, 1 rounds, model=Nemo3.5-30B-A3B) ---
+Mode: CONTINUOUS (queue stays full)
+[GPU Monitor] Using nvtop, sampling every 0.5s
+Continuous mode: 6 total requests, 6 always in-flight
+Slot [3] Done in 61.67s | Tokens: 1024 | Speed: 16.60 t/s
+Slot [4] Done in 61.72s | Tokens: 1024 | Speed: 16.59 t/s
+Slot [5] Done in 61.73s | Tokens: 1024 | Speed: 16.59 t/s
+Slot [2] Done in 61.73s | Tokens: 1024 | Speed: 16.59 t/s
+Slot [1] Done in 61.73s | Tokens: 1024 | Speed: 16.59 t/s
+Slot [0] Done in 61.73s | Tokens: 1024 | Speed: 16.59 t/s
+-------------------------------------------------------
+Total Wall Clock Time : 61.73s
+Total Requests        : 6 (1 rounds x 6)
+Total Tokens Generated: 6144
+Avg Latency per Req   : 61.72s
+Aggregate Throughput  : 99.52 t/s
+Per-slot ideal t/s    : 16.59 t/s (if perfectly parallel)
+
+--- GPU Load ---
+  Device 0 [AMD Radeon Pro V620]:
+    GPU Util: mean 39.9%% | peak 94%% | min 0%% | samples 115
+    MEM Util: mean 96.0%% | peak 96%%
+    Power: mean 75.8W | peak 93W
+    Temp: mean 36.1C | peak 39C
+  Device 1 [AMD Radeon Pro V620]:
+    GPU Util: mean 38.2%% | peak 89%% | min 0%% | samples 115
+    MEM Util: mean 84.0%% | peak 84%%
+    Power: mean 71.0W | peak 85W
+    Temp: mean 39.4C | peak 42C
+---------------------------------------------------------------------------------
+--- Starting Parallel Benchmark (3 streams, 1 rounds, model=Nemo3.5-30B-A3B) ---
+Mode: CONTINUOUS (queue stays full)
+[GPU Monitor] Using nvtop, sampling every 0.5s
+Continuous mode: 3 total requests, 3 always in-flight
+Slot [2] Done in 40.06s | Tokens: 1024 | Speed: 25.56 t/s
+Slot [1] Done in 40.10s | Tokens: 1024 | Speed: 25.54 t/s
+Slot [0] Done in 40.10s | Tokens: 1024 | Speed: 25.53 t/s
+-------------------------------------------------------
+Total Wall Clock Time : 40.10s
+Total Requests        : 3 (1 rounds x 3)
+Total Tokens Generated: 3072
+Avg Latency per Req   : 40.09s
+Aggregate Throughput  : 76.60 t/s
+Per-slot ideal t/s    : 25.53 t/s (if perfectly parallel)
+
+--- GPU Load ---
+  Device 0 [AMD Radeon Pro V620]:
+    GPU Util: mean 39.9%% | peak 81%% | min 0%% | samples 75
+    MEM Util: mean 96.0%% | peak 96%%
+    Power: mean 70.8W | peak 139W
+    Temp: mean 35.5C | peak 38C
+  Device 1 [AMD Radeon Pro V620]:
+    GPU Util: mean 36.7%% | peak 74%% | min 0%% | samples 75
+    MEM Util: mean 84.0%% | peak 84%%
+    Power: mean 65.0W | peak 79W
+    Temp: mean 38.7C | peak 41C
+---------------------------------------------------------------------------------
+--- Starting Parallel Benchmark (1 streams, 1 rounds, model=Nemo3.5-30B-A3B) ---
+Mode: CONTINUOUS (queue stays full)
+[GPU Monitor] Using nvtop, sampling every 0.5s
+Continuous mode: 1 total requests, 1 always in-flight
+Slot [0] Done in 20.99s | Tokens: 1024 | Speed: 48.78 t/s
+-------------------------------------------------------
+Total Wall Clock Time : 20.99s
+Total Requests        : 1 (1 rounds x 1)
+Total Tokens Generated: 1024
+Avg Latency per Req   : 20.99s
+Aggregate Throughput  : 48.77 t/s
+Per-slot ideal t/s    : 48.77 t/s (if perfectly parallel)
+
+--- GPU Load ---
+  Device 0 [AMD Radeon Pro V620]:
+    GPU Util: mean 41.1%% | peak 69%% | min 0%% | samples 39
+    MEM Util: mean 96.0%% | peak 96%%
+    Power: mean 63.2W | peak 79W
+    Temp: mean 33.8C | peak 36C
+  Device 1 [AMD Radeon Pro V620]:
+    GPU Util: mean 33.5%% | peak 59%% | min 0%% | samples 39
+    MEM Util: mean 84.0%% | peak 84%%
+    Power: mean 59.8W | peak 73W
+    Temp: mean 37.3C | peak 40C
+

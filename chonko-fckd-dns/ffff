@@ -1,0 +1,4 @@
+/etc/resolv.conf
+/etc/systemd/resolved.conf.d/99-lbl.conf
+strace host www.github.com
+/tmp/f
