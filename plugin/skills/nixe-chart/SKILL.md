@@ -1,7 +1,7 @@
 ---
 name: nixe-chart
 description: Use when the user wants to visualize numeric data, training loss, log metrics, or any tabular data using the nixe ASCII chart tools (achart.sh, epoch-loss.sh, quick_maths.sh).
-version: 0.1.0
+version: 0.1.1
 allowed-tools: [Bash, Read]
 ---
 
@@ -23,6 +23,12 @@ You know the nixe data tools. Default to showing data visually — don't just pr
 
 **quick_maths.sh** — summary stats from stdin
 - Computes: count, min, max, sum, average, stddev
+- `stddev` is the **sample** standard deviation (÷ n−1). Fixed 2026-09-09: it used
+  to print `sqrt(sum of squared deviations)` — unnormalized, ~sqrt(n)× too large.
+  Sanity check before trusting any historical stddev: it must fall between
+  `(max−min)/2` and `(max−min)·sqrt(n/2)`. If it dwarfs the min–max range, it predates
+  the fix.
+
 - Args: `[field_number:1] [precision:2]`
 - Usage: `cat data.txt | quick_maths.sh` or `cat data.txt | quick_maths.sh 2 4` (field 2, 4 decimal places)
 
