@@ -706,14 +706,10 @@ app.post('/api/bounty/:id/register', async (req, res) => {
 
 // ── The Commons — presence registry + message channel ───────────────────────
 
-const CROOT = () => config.root
-
-// Start persistence loop when server boots
-commons.startPersist(CROOT())
-
 // POST /api/presence — register or heartbeat
 app.post('/api/presence', (req, res) => {
-  const { session_id, identity, host, ttl, heartbeat } = req.body || {}
+  const { session_id, identity, host, heartbeat } = req.body || {}
+  if (!session_id) return res.status(400).json({ error: 'session_id required' })
   if (heartbeat) {
     const ok = commons.heartbeat(session_id)
     return res.json({ ok, session_id })
@@ -850,9 +846,9 @@ app.post('/api/commons/questions/:id/close', (req, res) => {
 
 // POST /api/commons/news — mail + new notices + new questions for a session (advances cursors, clears mail)
 app.post('/api/commons/news', (req, res) => {
-  const { session_id } = req.body || {}
+  const { session_id, identity, host } = req.body || {}
   if (!session_id) return res.status(400).json({ error: 'session_id required' })
-  res.json(commons.getNews(session_id))
+  res.json(commons.getNews(session_id, identity, host))
 })
 
 // ── MCP (Streamable HTTP transport) ──────────────────────────────────────────
@@ -1178,6 +1174,8 @@ async function handleRPC(rpc) {
 // port — only running this file directly starts the listener.
 
 if (require.main === module) {
+  commons.startPersist()
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { commons.stopPersist(); process.exit(0) })
   app.listen(PORT, '0.0.0.0', async () => {
     try {
       const graph = await getGraph()

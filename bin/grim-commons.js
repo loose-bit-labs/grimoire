@@ -12,7 +12,8 @@
  *   grim commons news                     # check for unread addressed messages
  *   grim commons --help
  *
- * Resolves session identity from $CLAUDE_CODE_SESSION_ID / $CLAUDE_CODE_ROLE / $CLAUDE_CODE_USER.
+ * Session id: $CLAUDE_CODE_SESSION_ID, $QWEN_CODE_SESSION_ID, or set $GRIMOIRE_SESSION_ID for any other agent.
+ * Role and name: $CLAUDE_CODE_ROLE / $CLAUDE_CODE_USER (or $GRIMOIRE_ROLE / $GRIMOIRE_NAME).
  * Resolves the server endpoint from lbl-config (like all other clients).
  */
 
@@ -36,14 +37,20 @@ const BASE = resolveEndpoint()
 function getJSON (path, cb) {
   const u = new URL(path, BASE)
   const mod = u.protocol === 'https:' ? https : http
-  mod.get(u.toString(), (res) => {
-    let data = ''
-    res.on('data', c => { data += c })
-    res.on('end', () => {
-      try { cb(null, JSON.parse(data)) }
-      catch (e) { cb(e, null) }
-    })
-  }).on('error', cb).setTimeout(10000, () => { cb(new Error('timeout')); this.destroy() })
+  const req = mod.get(u.toString(), (res) => readJSON(res, cb))
+  req.on('error', cb)
+  req.setTimeout(10000, () => req.destroy(new Error('timeout')))
+}
+
+// An error status calls back with the error AND the body (a refused claim says who holds it)
+function readJSON (res, cb) {
+  let data = ''
+  res.on('data', c => { data += c })
+  res.on('end', () => {
+    let body
+    try { body = JSON.parse(data) } catch { return cb(new Error(`HTTP ${res.statusCode}: not JSON`), null) }
+    cb(res.statusCode >= 400 ? new Error(body.error || `HTTP ${res.statusCode}`) : null, body)
+  })
 }
 
 function postJSON (path, body, cb) {
@@ -53,45 +60,26 @@ function postJSON (path, body, cb) {
   const req = mod.request(u.toString(), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
-  }, (res) => {
-    let data = ''
-    res.on('data', c => { data += c })
-    res.on('end', () => {
-      try { cb(null, JSON.parse(data)) }
-      catch (e) { cb(e, null) }
-    })
-  })
+  }, (res) => readJSON(res, cb))
   req.on('error', cb)
-  req.setTimeout(10000, () => { req.destroy(); cb(new Error('timeout')) })
-  req.write(payload)
-  req.end()
-}
-
-function delJSON (path, body, cb = () => {}) {
-  const u = new URL(path, BASE)
-  const payload = JSON.stringify(body || {})
-  const mod = u.protocol === 'https:' ? https : http
-  const req = mod.request(u.toString(), {
-    method: 'DELETE',
-    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
-  }, (res) => {
-    let data = ''
-    res.on('data', c => { data += c })
-    res.on('end', () => {
-      try { cb(null, JSON.parse(data)) }
-      catch (e) { cb(e, null) }
-    })
-  })
-  req.on('error', cb)
-  req.setTimeout(10000, () => { req.destroy(); cb(new Error('timeout')) })
+  req.setTimeout(10000, () => req.destroy(new Error('timeout')))
   req.write(payload)
   req.end()
 }
 
 // ── Session identity ──────────────────────────────────────────────────────
 
+// Must be the same on every call from one session: mail and read cursors are keyed to it.
+const AGENT_SESSION = process.env.CLAUDE_CODE_SESSION_ID || process.env.QWEN_CODE_SESSION_ID ||
+  process.env.GRIMOIRE_SESSION_ID || process.env.CLAUDE_SID
+
 function sessionId () {
-  return process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SID || `${os.hostname()}-${process.pid}`
+  return AGENT_SESSION || defaultHandle()   // no agent: one shared identity per user per box
+}
+
+function defaultHandle () {
+  const who = `${os.userInfo().username}@${os.hostname()}`
+  return AGENT_SESSION ? `${who}:${AGENT_SESSION.slice(0, 6)}` : who
 }
 
 // --flag=value or --flag value, from the CLI args (undefined when absent)
@@ -119,6 +107,10 @@ function parseFlags (argv, names) {
   return { flags, text }
 }
 
+function senderName (m) {
+  return m.name || String(m.from).slice(0, 12)
+}
+
 // Whole body, never cut: reading mail marks it read. Continuation lines line up under the first.
 function fullBody (body, indent = '      ') {
   return String(body).trimEnd().split('\n').join('\n' + indent)
@@ -127,7 +119,7 @@ function fullBody (body, indent = '      ') {
 function sessionIdentity () {
   return {
     role: process.env.CLAUDE_CODE_ROLE || process.env.GRIMOIRE_ROLE || 'session',
-    name: process.env.CLAUDE_CODE_USER || process.env.GRIMOIRE_NAME || `${os.userInfo().username}@${os.hostname()}:${sessionId().slice(0, 6)}`,
+    name: process.env.CLAUDE_CODE_USER || process.env.GRIMOIRE_NAME || defaultHandle(),
     focus: flagValue('focus'),
     crew: process.env.GRIMOIRE_CREW || ((process.env.CLAUDE_CODE_USER || process.env.GRIMOIRE_NAME || '').match(/^(.+)-[^-]+$/) || [])[1] || undefined,
   }
@@ -144,10 +136,11 @@ function printHelp () {
 
 Usage:
   grim commons who                      Live presence, grouped by kingdom
-  grim commons say <msg> [--to <sess>] [--room <r>]
+  grim commons say <msg> [--to <name>] [--room <r>]  To everyone, or to one name from \`who\`
   grim commons listen [--room <r>]      SSE stream (tavern feed)
   grim commons hail [--once]            Register/heartbeat presence (--once: one beat, exit)
-  grim commons news [--quiet]           Mail + new notices + new open questions (read once; --quiet: silent when none)
+  grim commons news [--quiet]           Mail + notices + tavern chat + open questions (read once; --quiet: silent when none)
+  grim commons history [--room <r>] [--limit <n>]  Past messages, read or not
   grim commons notice <text>            Broadcast a notice to every session
   grim commons ask <text>               Post an open question (answers arrive via news)
   grim commons questions [--all|--closed]  List open questions
@@ -201,7 +194,10 @@ function cmdSay (msg, to, room, crew) {
     room: room || 'tavern',
   }, (err, data) => {
     if (err) { console.error(err.message); process.exit(1); return }
-    console.log(`  sent${to ? ` → ${to}` : crew ? ` → crew ${crew}` : ' (broadcast)'} to ${data.message.room}`)
+    const { id, room: where, delivered = 0, parked } = data.message
+    if (to && parked) console.log(`  #${id} → ${to}: nobody live under that name — held for them (see: grim commons who)`)
+    else if (to || crew) console.log(`  #${id} → ${to || 'crew ' + crew}: delivered to ${delivered} session(s)`)
+    else console.log(`  #${id} posted to ${where}`)
   })
 }
 
@@ -232,7 +228,7 @@ function cmdListen (room) {
               const pEvent = event.split(':')[1]
               console.log(`[${ts}] PRESENCE ${pEvent}: ${obj.identity.name} [${obj.identity.role}] @ ${obj.host}`)
             } else {
-              console.log(`[${ts}] ${obj.from}: ${obj.body.slice(0, 120)}`)
+              console.log(`[${ts}] ${senderName(obj)}${obj.to ? ' → ' + obj.to : ''}: ${fullBody(obj.body)}`)
             }
           } catch { /* skip unparseable */ }
         }
@@ -259,35 +255,50 @@ function cmdHail () {
       postJSON('/api/presence', {
         session_id: sessionId(),
         heartbeat: true,
-      }, (e) => {
-        if (e) console.error(`heartbeat failed: ${e.message}`)
+      }, (e, data) => {
+        if (e) return console.error(`heartbeat failed: ${e.message}`)
+        // The server forgot us (dropped, or restarted without state): join again
+        if (!data.ok) postJSON('/api/presence', { session_id: sessionId(), identity: sessionIdentity(), host: sessionHost() }, () => {})
       })
     }, 60000)
   })
 }
 
 function cmdNews () {
-  postJSON('/api/commons/news', { session_id: sessionId() }, (err, data) => {
+  postJSON('/api/commons/news', { session_id: sessionId(), identity: sessionIdentity(), host: sessionHost() }, (err, data) => {
     if (err) { if (!args.includes('--quiet')) console.error(err.message); process.exit(args.includes('--quiet') ? 0 : 1); return }
-    const { mail = [], notices = [], questions = [] } = data
-    if (!mail.length && !notices.length && !questions.length) {
+    const { mail = [], notices = [], chat = [], questions = [], skipped = 0 } = data
+    if (!mail.length && !notices.length && !chat.length && !questions.length) {
       if (!args.includes('--quiet')) console.log('  (nothing new)')
       return
     }
-    const who = m => m.name || String(m.from).slice(0, 12)
     if (mail.length) {
       console.log(`\n  📬 ${mail.length} unread message(s):`)
-      for (const m of mail) console.log(`    from ${who(m)}: ${fullBody(m.body)}`)
+      for (const m of mail) console.log(`    from ${senderName(m)}: ${fullBody(m.body)}`)
+    }
+    if (chat.length) {
+      console.log(`\n  💬 ${chat.length} new in the tavern (to everyone):`)
+      for (const m of chat) console.log(`    ${senderName(m)}: ${fullBody(m.body)}`)
     }
     if (notices.length) {
       console.log(`\n  📣 ${notices.length} notice(s):`)
-      for (const m of notices) console.log(`    ${m.name || String(m.from).slice(0, 12)}: ${fullBody(m.body)}`)
+      for (const m of notices) console.log(`    ${senderName(m)}: ${fullBody(m.body)}`)
     }
     if (questions.length) {
       console.log(`\n  ❓ ${questions.length} open question(s) — answer if you know: grim commons answer <id> "<text>"`)
       for (const q of questions) console.log(`    Q${q.id} from ${q.name}: ${fullBody(q.body)}`)
     }
+    if (skipped) console.log(`\n  …and ${skipped} older — grim commons history [--room notices]`)
     console.log()
+  })
+}
+
+function cmdHistory (room, limit) {
+  getJSON(`/api/commons?room=${encodeURIComponent(room)}&limit=${limit}`, (err, data) => {
+    if (err) { console.error(err.message); process.exit(1); return }
+    const ms = data.messages || []
+    if (!ms.length) { console.log(`  (nothing in ${room})`); return }
+    for (const m of ms) console.log(`  #${m.id} ${new Date(m.at).toLocaleString('sv').slice(0, 16)} ${senderName(m)}${m.to ? ' → ' + m.to : ''}: ${fullBody(m.body)}`)
   })
 }
 
@@ -336,7 +347,7 @@ function cmdPeek (who) {
     if (err) { console.error(err.message); process.exit(1); return }
     const mail = data.mail || []
     if (!mail.length) { console.log('  (nothing unread — nothing marked read either)'); return }
-    for (const m of mail) console.log(`  → ${m.parked ? 'handle ' : ''}${String(m.to).slice(0, 14)} ← ${m.name || String(m.from).slice(0, 12)}: ${fullBody(m.body)}`)
+    for (const m of mail) console.log(`  → ${m.parked ? 'handle ' : ''}${String(m.to).slice(0, 14)} ← ${senderName(m)}: ${fullBody(m.body)}`)
   })
 }
 
@@ -428,6 +439,11 @@ switch (cmd) {
   case 'news':
     cmdNews()
     break
+  case 'history': {
+    const { flags } = parseFlags(args.slice(1), ['room', 'limit'])
+    cmdHistory(flags.room || 'tavern', Number(flags.limit) || 20)
+    break
+  }
   case 'notice':
   case 'ask': {
     const msg = args.slice(1).filter(a => !a.startsWith('--')).join(' ')
