@@ -12,7 +12,9 @@ prefix caches stay warm and neither card eats the whole fleet.
 
 ## Setup (tbona)
 
-Script: `/home/vgvm/tmp/locatesta/muse-shim.mjs` (Node, raw `node:http`, no deps).
+Script: `bin/muse-shim.mjs` in the grimoire repo (Node, raw `node:http`, no deps;
+tests in `test/muse-shim.test.js`). Point the unit's `ExecStart` there: early copies
+in `~/tmp/locatesta` logged a route but sent every request to the first card.
 Systemd user units (in `~/.config/systemd/user/`):
 
 | unit | port | device |
@@ -31,8 +33,8 @@ Start all three: `systemctl --user start llama-muse-v0 llama-muse-v1 muse-shim`
 
 ## How affinity works
 
-- **Key:** SHA-256 (16 hex) of system prompt + first user message, first 4096
-  chars. The stable head of an agent prompt; history grows below it, so the
+- **Key:** SHA-256 (16 hex) of the system prompt's first 4096 chars + the whole
+  first user message. The stable head of an agent prompt; history grows below it, so the
   key does not change turn to turn. Hashing the whole prompt would re-key
   every turn.
 - **Sticky:** `key -> backend`, 2 h TTL, 8192 cap. A hit reuses the pinned
