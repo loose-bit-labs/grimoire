@@ -103,6 +103,27 @@ function flagValue (name) {
   return i >= 0 && a[i + 1] && !a[i + 1].startsWith('--') ? a[i + 1] : undefined
 }
 
+// Split args into known --flags (--flag=value or --flag value) and the remaining text.
+// A flag with no value exits: a dropped --to would turn a private message into a broadcast.
+function parseFlags (argv, names) {
+  const flags = {}
+  const text = []
+  for (let i = 0; i < argv.length; i++) {
+    const name = names.find(n => argv[i] === '--' + n || argv[i].startsWith('--' + n + '='))
+    if (!name) { if (!argv[i].startsWith('--')) text.push(argv[i]); continue }
+    const inline = argv[i] !== '--' + name
+    const value = inline ? argv[i].slice(name.length + 3) : argv[++i]
+    if (!value || (!inline && value.startsWith('--'))) { console.error(`grim commons: --${name} needs a value`); process.exit(1) }
+    flags[name] = value
+  }
+  return { flags, text }
+}
+
+// Whole body, never cut: reading mail marks it read. Continuation lines line up under the first.
+function fullBody (body, indent = '      ') {
+  return String(body).trimEnd().split('\n').join('\n' + indent)
+}
+
 function sessionIdentity () {
   return {
     role: process.env.CLAUDE_CODE_ROLE || process.env.GRIMOIRE_ROLE || 'session',
@@ -256,15 +277,15 @@ function cmdNews () {
     const who = m => m.name || String(m.from).slice(0, 12)
     if (mail.length) {
       console.log(`\n  📬 ${mail.length} unread message(s):`)
-      for (const m of mail) console.log(`    from ${who(m)}: ${m.body.slice(0, 300)}`)
+      for (const m of mail) console.log(`    from ${who(m)}: ${fullBody(m.body)}`)
     }
     if (notices.length) {
       console.log(`\n  📣 ${notices.length} notice(s):`)
-      for (const m of notices) console.log(`    ${m.name || String(m.from).slice(0, 12)}: ${m.body.slice(0, 300)}`)
+      for (const m of notices) console.log(`    ${m.name || String(m.from).slice(0, 12)}: ${fullBody(m.body)}`)
     }
     if (questions.length) {
       console.log(`\n  ❓ ${questions.length} open question(s) — answer if you know: grim commons answer <id> "<text>"`)
-      for (const q of questions) console.log(`    Q${q.id} from ${q.name}: ${q.body.slice(0, 300)}`)
+      for (const q of questions) console.log(`    Q${q.id} from ${q.name}: ${fullBody(q.body)}`)
     }
     console.log()
   })
@@ -315,7 +336,7 @@ function cmdPeek (who) {
     if (err) { console.error(err.message); process.exit(1); return }
     const mail = data.mail || []
     if (!mail.length) { console.log('  (nothing unread — nothing marked read either)'); return }
-    for (const m of mail) console.log(`  → ${m.parked ? 'handle ' : ''}${String(m.to).slice(0, 14)} ← ${m.name || String(m.from).slice(0, 12)}: ${m.body.slice(0, 200)}`)
+    for (const m of mail) console.log(`  → ${m.parked ? 'handle ' : ''}${String(m.to).slice(0, 14)} ← ${m.name || String(m.from).slice(0, 12)}: ${fullBody(m.body)}`)
   })
 }
 
@@ -387,24 +408,18 @@ switch (cmd) {
     cmdWho()
     break
   case 'say': {
-    const rest = args.slice(1)
-    const toM = rest.find(a => a.startsWith('--to='))
-    const roomM = rest.find(a => a.startsWith('--room='))
-    const to = toM ? toM.slice(5) : null
-    const crewM = rest.find(a => a.startsWith('--to-crew='))
-    const crewArg = crewM ? crewM.slice(10) : null
+    const { flags, text: msgParts } = parseFlags(args.slice(1), ['to', 'room', 'to-crew'])
+    const to = flags.to || null
+    const crewArg = flags['to-crew'] || null
     const crew = crewArg === 'mine' ? sessionIdentity().crew : crewArg
     if (crewArg === 'mine' && !crew) { console.error('no crew set (GRIMOIRE_CREW, or a name like crew-member)'); process.exit(1) }
-    const room = roomM ? roomM.slice(7) : 'tavern'
-    // Find the first non-flag argument as the message
-    const msgParts = rest.filter(a => !a.startsWith('--'))
+    const room = flags.room || 'tavern'
     if (msgParts.length === 0) { console.error('Usage: grim commons say <msg> [--to <sess>] [--room <r>]'); process.exit(1) }
     cmdSay(msgParts.join(' '), to, room, crew)
     break
   }
   case 'listen': {
-    const room = args.find(a => a.startsWith('--room='))
-    cmdListen(room ? room.slice(7) : 'tavern')
+    cmdListen(parseFlags(args.slice(1), ['room']).flags.room || 'tavern')
     break
   }
   case 'hail':
