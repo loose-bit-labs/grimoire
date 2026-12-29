@@ -20,7 +20,9 @@
     "anthropic": "mh_llama",
     "a1111":     "a1111",
 	"ollama":    "chonko_ollama",
-	"coding":    "mh_llama"
+	"coding":    "mh_llama",
+    "piper":     "piper",
+    "whisper":   "whisper"
   },
   "ports": {
     "grim_rig": 18081,
@@ -35,6 +37,8 @@
     "a1111":  "http://superack:7860",
     "grimoire":   "http://aid:3663",
     "ner":        "http://aid:3773",
+    "piper":      "http://aid:5000",
+    "whisper":    "http://aid:51015",
     "prometheus": "http://aid:9090"
   }
 }
