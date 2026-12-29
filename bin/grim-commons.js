@@ -126,7 +126,7 @@ function sessionIdentity () {
 }
 
 function sessionHost () {
-  return process.env.GRIMOIRE_HOST || os.hostname() || 'unknown'
+  return os.hostname() || 'unknown'   // not $GRIMOIRE_HOST: that is the server's address
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────

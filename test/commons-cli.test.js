@@ -107,3 +107,8 @@ test('a refused claim still names the holder', async () => {
   assert.equal(code, 1)
   assert.match(stdout, /HELD by bob/)
 })
+
+test('the box is its hostname even when GRIMOIRE_HOST names the server', async () => {
+  const { posts } = await run(['hail', '--once'], { ok: true }, { GRIMOIRE_HOST: 'http://localhost:3663' })
+  assert.equal(posts[0].host, require('node:os').hostname())
+})
