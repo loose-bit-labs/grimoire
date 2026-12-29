@@ -45,6 +45,7 @@ const { loadFleet } = require('../lib/fleet')
 const { scanProjects, projectStatus, toPrometheus } = require('../lib/hmm')
 const { probeLlama, renderProbe, probeToProm } = require('../lib/llama-probe')
 const rigDns = require('../lib/rig-dns')
+const { runningServices, runningLlms, amdSysfsGpus, fillAmdVram } = require('../lib/rig-running')
 
 const LOCAL_HOSTNAME = os.hostname().toLowerCase()
 
@@ -221,7 +222,11 @@ function fleetToDisplay(member) {
     state:     member.state,
     lastSeen:  member.lastSeen,
     gpu:       member.up ? { name: member.gpu, used: vramUsedMb, free: vramTotalMb - vramUsedMb, total: vramTotalMb } : null,
-    services:  [],
+    util:      member.util,
+    temp:      member.temp,
+    llms:      member.llms || null,
+    services:  member.running || [],
+    old:       member.up && !member.running,   // agent predates service reporting
   }
 }
 
@@ -255,7 +260,8 @@ function buildScript(box) {
     // VRAM: output raw CSV (name, used_MiB, free_MiB, total_MiB) or NO_GPU
     `nvidia-smi --query-gpu=name,memory.used,memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 || echo NO_GPU`,
     // Services: each outputs "name:OK" or "name:FAIL"
-    ...box.services.map(s => `{ ${s.check}; } && echo "${s.name}:OK" || echo "${s.name}:FAIL"`),
+    // A check may signal failure by exit code or by printing FAIL (while exiting 0).
+    ...box.services.map(s => `if out=$( { ${s.check}; } 2>/dev/null ) && [ "\${out%FAIL}" = "$out" ]; then echo "${s.name}:OK"; else echo "${s.name}:FAIL"; fi`),
   ]
   return lines.join('\n')
 }
@@ -292,7 +298,7 @@ async function checkBox(box) {
   const script      = buildScript(box)
   const { ok, out } = await runScript(box, script)
 
-  if (!ok && !out) {
+  if (!ok) {   // ssh's own error text is not a report
     return { host: box.host, label: box.label, note: box.note, reachable: false, gpu: null, services: [] }
   }
 
@@ -410,71 +416,132 @@ function seenCell(r) {
   return (r.state === 'stale' ? '⚠ ' : '') + fmtAge(r.lastSeen)
 }
 
-/** Build the table rows (pure — tested). */
-function displayRows(results) {
-  const header = ['HOST', 'GPU', 'VRAM', 'USE', 'SEEN', 'MODEL / SERVICES']
+/** 262144 → "256k" */
+function fmtCtx(n) {
+  return n >= 1024 ? `${Math.round(n / 1024)}k` : String(n)
+}
+
+function fmtLlm(l) {
+  const bits = [`${l.model} :${l.port}`]
+  if (l.ctx) bits.push(`${fmtCtx(l.ctx)} ctx`)
+  if (l.slots != null) bits.push(l.busy ? `${l.busy}/${l.slots} busy` : 'idle')
+  return bits.join('  ')
+}
+
+const NO_PAINT = { bold: s => s, dim: s => s, red: s => s, green: s => s, yellow: s => s, cyan: s => s }
+const ansi = n => s => `\x1b[${n}m${s}\x1b[0m`
+const PAINT = { bold: ansi(1), dim: ansi(2), red: ansi(31), green: ansi(32), yellow: ansi(33), cyan: ansi(36) }
+
+/** Wrap already-padded [plain, painted] items onto lines no wider than `width`. */
+function wrapItems(items, width, gap = '  ') {
+  const lines = []
+  let line = '', len = 0
+  for (const [plain, painted] of items) {
+    if (len && len + gap.length + plain.length > width) { lines.push(line); line = ''; len = 0 }
+    line += (len ? gap : '') + painted
+    len += (len ? gap.length : 0) + plain.length
+  }
+  if (len) lines.push(line)
+  return lines
+}
+
+/** What is running on one box: model servers first, then services (failed ones first). */
+function detailLines(r, { paint = NO_PAINT, width = 100 } = {}) {
+  const lines = (r.llms || []).map(l => paint.cyan(`▸ ${fmtLlm(l)}`))
+  const items = [...(r.services || [])]
+    .map(s => ({ name: s.name, state: s.state || (s.up ? 'running' : 'stopped') }))
+    .sort((a, b) => (b.state === 'failed') - (a.state === 'failed'))
+    .map(({ name, state }) => {
+      const mark = state === 'failed' ? '✗' : state === 'starting' ? '◌' : state === 'stopped' ? DOWN : UP
+      const color = state === 'failed' ? paint.red : state === 'starting' ? paint.yellow : state === 'stopped' ? paint.dim : paint.green
+      return [`${mark} ${name}`, `${color(mark)} ${name}`]
+    })
+  lines.push(...wrapItems(items, width))
+  if (r.old) lines.push(paint.dim('services unknown: needs a pull + grim-rig-serve restart'))
+  return lines
+}
+
+/** Build the table: one row per box, with what it is running indented underneath (pure — tested). */
+function displayRows(results, { paint = NO_PAINT, width = 100 } = {}) {
+  const header = ['HOST', 'GPU', 'VRAM', 'USE', 'LOAD', 'TEMP', 'SEEN']
   const rows = results.map(r => {
     const seen = seenCell(r)
     if (!r.reachable) {
       const why = r.state === undefined ? `${DOWN} unreachable` : r.lastSeen == null ? `${DOWN} no report` : `${DOWN} silent`
-      return [r.label, why, '', '', seen, '']
+      return [r.label, why, '', '', '', '', seen]
     }
     const { vram, pct } = vramCells(r.gpu)
-    const tail = fmtServices(r.services) || (r.note ? r.note : DASH)
-    return [r.label, r.gpu ? gpuName(r.gpu.name) : DASH, vram, pct, seen, tail]
+    const hasGpu = r.gpu && r.gpu.total > 0
+    return [r.label, r.gpu ? gpuName(r.gpu.name) : DASH, vram, pct,
+      hasGpu && r.util != null ? `${r.util}%` : DASH, hasGpu && r.temp ? `${r.temp}°C` : DASH, seen]
   })
-  const width = header.map((h, i) => Math.max(h.length, ...rows.map(row => row[i].length)))
-  const right = new Set([2, 3])   // numbers right-aligned
-  const fmt = row => row.map((c, i) => i === row.length - 1 ? c : right.has(i) ? c.padStart(width[i]) : c.padEnd(width[i])).join('  ').trimEnd()
-  return [fmt(header), ...rows.map(fmt)]
+  const widths = header.map((h, i) => Math.max(h.length, ...rows.map(row => row[i].length)))
+  const right = new Set([2, 3, 4, 5])   // numbers right-aligned
+  const heat = (text, n, warn, hot) => n >= hot ? paint.red(text) : n >= warn ? paint.yellow(text) : text
+  const pad = row => row.map((c, i) => right.has(i) ? c.padStart(widths[i]) : c.padEnd(widths[i]))
+
+  const out = [paint.dim(pad(header).join('  ').trimEnd())]
+  results.forEach((r, n) => {
+    const cells = pad(rows[n])
+    if (!r.reachable) { out.push(paint.dim(cells.join('  ').trimEnd())); return }
+    cells[0] = paint.bold(cells[0])
+    cells[3] = heat(cells[3], parseInt(rows[n][3], 10), 90, 97)
+    cells[5] = heat(cells[5], parseInt(rows[n][5], 10), 75, 85)
+    if (r.state === 'stale') cells[6] = paint.yellow(cells[6])
+    out.push(cells.join('  ').trimEnd())
+    const indent = ' '.repeat(widths[0] + 2)
+    for (const l of detailLines(r, { paint, width: Math.max(30, width - indent.length) })) out.push(indent + l)
+  })
+  return out
 }
 
 function display(results, elapsed) {
+  const tty = process.stdout.isTTY && !process.env.NO_COLOR
+  const paint = tty ? PAINT : NO_PAINT
+  const width = Math.min(process.stdout.columns || 100, 120) - 4
   const time = new Date().toTimeString().slice(0, 8)
-  const lines = displayRows(results)
-  const w = Math.max(...lines.map(l => l.length))
   const title = 'GRIMOIRE RIG'
-  console.log(`\n  ${title}  ${'─'.repeat(Math.max(4, w - title.length - time.length - 4))}  ${time}\n`)
-  for (const l of lines) console.log(`  ${l}`)
-  console.log(`\n  ${UP} running  ${DOWN} stopped/silent  ⚠ stale report    ${elapsed}ms\n`)
+  const up = results.filter(r => r.reachable).length
+  const failed = results.reduce((n, r) => n + (r.services || []).filter(s => s.state === 'failed').length, 0)
+  const sum = `${up}/${results.length} boxes up${failed ? `, ${failed} failed service${failed > 1 ? 's' : ''}` : ''}`
+  const rule = '─'.repeat(Math.max(4, width - title.length - time.length - sum.length - 6))
+  console.log(`\n  ${paint.bold(title)}  ${sum}  ${paint.dim(rule)}  ${time}\n`)
+  for (const l of displayRows(results, { paint, width })) console.log(`  ${l}`)
+  console.log(paint.dim(`\n  ▸ model server  ${UP} running  ◌ starting  ✗ failed  ⚠ stale report    ${elapsed}ms\n`))
 }
 
 // ── Status command ────────────────────────────────────────────────────────────
 
+/** Boxes whose agent is too old to report models: ask their usual ports directly. */
+async function fillLlms(results, ask = runningLlms) {
+  await Promise.all(results.map(async r => {
+    if (r.reachable && !r.llms) r.llms = await ask(r.host)
+  }))
+  return results
+}
+
 async function status({ json = false } = {}) {
   const t0 = Date.now()
 
-  if (isLocal) {
-    // Hub path: local fan-out via loadBoxes + checkBox (unchanged)
-    const boxes = await loadBoxes()
-    const results = await Promise.all(boxes.filter(b => !b.skip).map(checkBox))
-    const elapsed = Date.now() - t0
-    if (json) {
-      console.log(JSON.stringify({ boxes: results, elapsed }, null, 2))
-      return
-    }
-    display(results, elapsed)
-    return
-  }
-
-  // Client path: fetch fleet from the rig hub
+  // Every box reports itself to the hub; read that, on the hub and off it.
   const hub = resolveRigHub()
-  if (!hub) {
-    console.error('grim rig: no local fleet inventory and no reachable rig hub.')
-    console.error('  If this is a client box, run deploy/setup-client.sh.')
-    console.error('  Set endpoints.rig_hub in ~/.config/lbl-config.json to point at the hub.')
+  const fleet = hub ? await fetchFleetRemote(hub) : null
+  let results
+  if (fleet && fleet.boxes) {
+    results = fleet.boxes.map(fleetToDisplay)
+  } else if (isLocal) {
+    console.error('grim rig: rig hub not answering, checking boxes over ssh (rig.json services only)')
+    const boxes = await loadBoxes()
+    results = await Promise.all(boxes.filter(b => !b.skip).map(checkBox))
+  } else {
+    console.error(hub ? `grim rig: cannot reach rig hub at ${hub}/fleet` : 'grim rig: no local fleet inventory and no reachable rig hub.')
+    console.error(hub ? '  Check that the hub rig agent is running (grim rig serve).'
+      : '  Run deploy/setup-client.sh, or set endpoints.rig_hub in ~/.config/lbl-config.json.')
     process.exit(1)
   }
 
-  const fleet = await fetchFleetRemote(hub)
+  await fillLlms(results)
   const elapsed = Date.now() - t0
-  if (!fleet || !fleet.boxes) {
-    console.error(`grim rig: cannot reach rig hub at ${hub}/fleet`)
-    console.error('  Check that the hub rig agent is running (grim rig serve).')
-    process.exit(1)
-  }
-
-  const results = fleet.boxes.map(fleetToDisplay)
   if (json) {
     console.log(JSON.stringify({ boxes: results, elapsed }, null, 2))
     return
@@ -999,6 +1066,11 @@ async function buildSnapshot(boxes) {
     })
   }
 
+  const [runningUnits, llms] = await Promise.all([
+    runningServices().catch(() => []),
+    runningLlms().catch(() => []),
+  ])
+
   // Host metrics
   let cpuLoad = 0
   let memUsed = 0
@@ -1031,6 +1103,8 @@ async function buildSnapshot(boxes) {
       const smiGpus = await getSmiGpus().catch(() => [])
       allGpus = selectAllComputeGpus(graphics, smiGpus)
     }
+    // Some AMD cards come back with no VRAM from the tools; the kernel knows it.
+    if (allGpus.some(g => !g.vram)) fillAmdVram(allGpus, amdSysfsGpus())
     gpuInfo = allGpus[0] || null
     gpuFallback = allGpus.length > 0 && (allGpus[0].vendor || '').includes('AMD')
       ? await getGpuMetricsFallback().catch(() => null)
@@ -1096,6 +1170,8 @@ async function buildSnapshot(boxes) {
       } : null,
     },
     services,
+    running: runningUnits,
+    llms,
     lastUpdated: new Date().toISOString(),
   }
 }
@@ -1268,10 +1344,11 @@ const REPORT_MAX_BYTES = 1024 * 1024
 /** Summarize one /status snapshot into a /fleet member. */
 function summarizeStatus(name, data) {
   const { vramTotal, vramUsed, util, temp, model: gpuModel } = aggregateGpus(data.host || {})
-  let model = '—'
+  const llms = data.llms || null
+  let model = llms && llms.length ? llms[0].model : '—'
   for (const svc of (data.services || [])) {
     const loaded = (svc.models || []).find(m => m.loaded)
-    if (loaded) { model = loaded.name; break }
+    if (loaded && model === '—') { model = loaded.name; break }
   }
   return {
     name,
@@ -1281,6 +1358,9 @@ function summarizeStatus(name, data) {
     temp,
     model,
     gpu: gpuModel,
+    // absent when the box's agent predates them — "unknown", not "none"
+    ...(data.running ? { running: data.running } : {}),
+    ...(llms ? { llms } : {}),
   }
 }
 
@@ -1293,7 +1373,8 @@ function summarizeStatus(name, data) {
  */
 /** Roster name for a reporting hostname (label/host/alias match), or null if off-roster. */
 function rosterName(boxes, host) {
-  const box = (boxes || []).find(b => !b.skip && [b.label, b.host, ...(b.aliases || [])].includes(host))
+  const names = [host, String(host).replace(/\.local$/, '')]   // macs report as "<name>.local"
+  const box = (boxes || []).find(b => !b.skip && [b.label, b.host, ...(b.aliases || [])].some(n => names.includes(n)))
   return box ? (box.label || box.host) : null
 }
 
@@ -1670,7 +1751,7 @@ function serve({ port = 18081, interval = 5, listen = '127.0.0.1', boxes, probe 
   }
 }
 
-module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, gpuName, displayRows, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, fleetFromReports, rosterName, summarizeStatus, hubIsSelf, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
+module.exports = { status, controlService, findBoxesForService, parseVRAM, parseBoxOutput, fmtGPU, fmtServices, gpuName, displayRows, detailLines, fillLlms, buildScript, checkBox, summarizeStatus, serviceType, metricsUrl, pollService, discoverLocalServices, parseNvidiaSmi, parseRocmSmi, getComputeApps, getSmiGpus, parseSmiGpus, getNvtopGpus, parseNvtop, selectComputeGpu, selectAllComputeGpus, buildSnapshot, toPrometheusText, aggregateGpus, fleetFromReports, rosterName, hubIsSelf, serveStatic, serve, serveDashboard, loadBoxes, loadBoxesGraceful, fetchFleetRemote, fleetToDisplay, resolveRigHub, parseDuration, toEpoch, queryRange, summarize, fmt, history, upsertBox, reconcileTelemetry }
 
 // ── History (Prometheus query_range) ──────────────────────────────────────────
 
@@ -1898,7 +1979,7 @@ async function main() {
          grim rig reconcile              Regenerate telemetry from rig.json + reload Prometheus
 
   Subcommands:
-    status (default)   Show VRAM + service status for all boxes
+    status (default)   GPUs, model servers and running services on every box
     up <service>       systemctl start <service>
     down <service>     systemctl stop <service>
     history <host>     Query Prometheus for host telemetry over a time range
