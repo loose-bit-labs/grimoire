@@ -584,6 +584,11 @@ All other args pass through to qwen.`
       return
     }
 
+    // Commons mail on every prompt, as Claude Code gets from the plugin. Never blocks the launch.
+    try {
+      if (require('../lib/qwen-hook').ensureMailHook() === 'added') console.log('   commons: mail hook added to ~/.qwen/settings.json')
+    } catch (e) { console.error(`⚠ commons mail hook not installed — ${e.message}`) }
+
     // Grimoire MCP config
     const grimoireHome = process.env.QWEN_GRIMOIRE || GRIMOIRE_HOME
     const grimoireServer = this.env.QWEN_GRIMOIRE_SERVER
