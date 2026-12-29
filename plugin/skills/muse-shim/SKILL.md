@@ -41,8 +41,10 @@ Start all three: `systemctl --user start llama-muse-v0 llama-muse-v1 muse-shim`
   assignment tie-break is load-bearing — with sequential requests in-flight
   is always 0 and without it everything piles onto :11411.
 - **Hotspot escape:** sticky hit honored unless the backend is down
-  (failover, mapping reassigned) or in-flight >= `SHIM_HARD_CAP` (4, i.e. 2x
-  `--parallel`) — spill that one turn only.
+  (failover, mapping reassigned) or in-flight >= `SHIM_HARD_CAP` (2, equal to
+  `--parallel` — beyond that llama-server queues instead of decoding, so
+  spill that one turn only). Backends bind `127.0.0.1` only; the shim is the
+  only front door, so direct backend hits cannot bypass affinity.
 - **Health:** `/health` polled every 5 s. Connection error before first
   response byte retries on the other backend.
 
