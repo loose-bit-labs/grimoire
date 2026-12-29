@@ -44,8 +44,9 @@ async function _main() {
     process.exit(1)
   }
 
-  const args = minimist(process.argv.slice(2), {
-    string: ['state', 'delay'],
+  const argvStart = (process.argv[2] === 'outbox') ? 3 : 2 // grim.js passes its subcommand along
+  const args = minimist(process.argv.slice(argvStart), {
+    string: ['state', 'delay', '_'], // _: a Discord id is too big for a number
     alias: { h: 'help' },
   })
 

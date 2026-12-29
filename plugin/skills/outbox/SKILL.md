@@ -33,7 +33,7 @@ You manage the outbox — a queue of messages waiting to be delivered. The agent
 
 2. `<to>` is the destination identifier — a channel name, room, user id, etc. The outbox is opaque about what `<to>` means; the delivery layer decides.
 
-3. Messages are scanned every 5 minutes by the background scanner (`grim outbox-scan`). In v1, deliveries are logged to journal (the scanner writes to stderr).
+3. Swandive delivers due messages to Discord every 30 seconds, so `<to>` must be a Discord channel id it can reach. If swandive is down, messages wait.
 
 4. `--delay N` schedules delivery N seconds from now. The message stays in `pending` state until the delay expires.
 
@@ -44,9 +44,9 @@ You manage the outbox — a queue of messages waiting to be delivered. The agent
 ## Rules
 
 - **Run on the KB host only.** Without `GRIMOIRE_ROOT` the command exits 1.
-- The scanner runs every 5 min — messages can be up to 5 minutes late.
+- A failed delivery is retried after 10 minutes, up to 5 attempts.
 - Silent messages are never delivered; they persist for later review.
-- `grim outbox-scan --dry-run` shows due messages without delivering them.
+- `grim outbox-scan` shows due messages. It never delivers or changes them.
 - Messages are atomic: a crash mid-delivery leaves the message re-claimable (at-least-once).
 
 ## Tone

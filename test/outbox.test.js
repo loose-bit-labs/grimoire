@@ -142,6 +142,29 @@ describe('scan — claims due messages', () => {
     assert.strictEqual(m2.state, 'delivering')
   })
 
+  it('re-claims a stale "delivering" message, but gives up after 5 attempts', async () => {
+    const root = mktmp()
+    await O.add(root, { to: 'x', msg: 'hello' })
+    const age = () => O.mutate(root, messages => {
+      messages[0].claimedAt = new Date(Date.now() - 11 * 60e3).toISOString()
+      return { messages }
+    })
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      assert.strictEqual((await O.scan(root))[0].attempt, attempt)
+      await age()
+    }
+    assert.deepStrictEqual(await O.scan(root), [])
+  })
+
+  it('outbox-scan only looks: the message stays pending for the real deliverer', async () => {
+    const root = mktmp()
+    await O.add(root, { to: 'x', msg: 'hello' })
+    const out = execFileSync(process.execPath, [require.resolve('../bin/grim-outbox-scan.js')],
+      { encoding: 'utf8', env: { ...process.env, GRIMOIRE_ROOT: root } })
+    assert.match(out, /1 message/)
+    assert.strictEqual(O.list(root)[0].state, 'pending')
+  })
+
   it('empty queue returns empty array without spinning', async () => {
     const root = mktmp()
     const due = await O.scan(root)
@@ -271,4 +294,24 @@ describe('delayed delivery respects deliverBy', () => {
     assert.strictEqual(due.length, 1)
     assert.strictEqual(due[0].to, 'x')
   })
+})
+
+// ── Through the dispatcher ───────────────────────────────────────────────────
+
+describe('grim <command> list', () => {
+  for (const command of ['outbox', 'timers']) {
+    it(`grim ${command} list works through bin/grim.js`, () => {
+      execFileSync(process.execPath, [require.resolve('../bin/grim.js'), command, 'list'],
+        { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, GRIMOIRE_ROOT: mktmp() } })
+    })
+  }
+})
+
+it('grim outbox add keeps an all-digit destination exact', () => {
+  const root = mktmp()
+  const to = '9'.repeat(19)
+  execFileSync(process.execPath, [require.resolve('../bin/grim.js'), 'outbox', 'add', to, 'hi', 'there'],
+    { encoding: 'utf8', env: { ...process.env, GRIMOIRE_ROOT: root } })
+  assert.strictEqual(O.list(root)[0].to, to)
+  assert.strictEqual(O.list(root)[0].msg, 'hi there')
 })

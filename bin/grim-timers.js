@@ -70,7 +70,8 @@ async function _main() {
     process.exit(1)
   }
 
-  const args = minimist(process.argv.slice(2), {
+  const argvStart = (process.argv[2] === 'timers') ? 3 : 2 // grim.js passes its subcommand along
+  const args = minimist(process.argv.slice(argvStart), {
     string: ['status', 'url'],
     alias: { h: 'help' },
     unknown: [],
