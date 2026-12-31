@@ -44,6 +44,7 @@ const COMMANDS = {
   'roadmap':       { script: 'grim-roadmap.js',       desc: 'How much work is left on the ROADMAP    (The Ledger)'      },
   'librarian':     { script: 'grim-librarian.js',     desc: 'KB durability: commit + push on cadence   (The Librarian)' },
   'watchdog':      { script: 'grim-watchdog.js',      desc: 'DM when a service or log goes bad          (The Watchdog)' },
+  'backup':        { script: 'grim-backup.js',        desc: 'Nightly copies of the NPC databases       (The Vault)' },
   'hmm':           { script: 'grim-hmm.js',           desc: 'Pact project statuses (The Guild Hall)'    },
   'bounty':        { script: 'grim-bounty.js',        desc: 'Claimable cross-repo work pool        (The Bounty Board)' },
   'commons':       { script: 'grim-commons.js',       desc: 'Inter-session presence + chat         (The Commons)'      },

@@ -55,6 +55,23 @@ function _countChanges() {
   return { new: newCount, updated: updatedCount }
 }
 
+/** Commits the remote does not have yet; 0 when the branch has no upstream. */
+function _unpushed() {
+  try { return Number(_git('rev-list --count @{u}..HEAD')) } catch { return 0 }
+}
+
+/** Push — on failure the local commits are kept and the next cycle retries. */
+function _push(what) {
+  try {
+    _git('push')
+    console.log(`grim librarian: pushed (${what})`)
+  } catch (e) {
+    console.error(`grim librarian: push failed — ${e.message}`)
+    console.error('Local commit kept; retry on next cycle.')
+    process.exit(2)
+  }
+}
+
 // ── commit ────────────────────────────────────────────────────────────────────
 
 function cmdCommit() {
@@ -78,7 +95,8 @@ function cmdCommit() {
 
   const counts = _countChanges()
   if (counts.new === 0 && counts.updated === 0) {
-    // Clean — exit quietly, no empty commits
+    // Clean — no empty commits, but retry a push that failed on an earlier cycle
+    if (_unpushed() > 0) _push('retrying earlier commits')
     process.exit(0)
   }
 
@@ -96,15 +114,7 @@ function cmdCommit() {
     process.exit(1)
   }
 
-  // Push — non-fatal on failure; next cycle retries
-  try {
-    _git('push')
-    console.log(`grim librarian: pushed (${msg})`)
-  } catch (e) {
-    console.error(`grim librarian: push failed — ${e.message}`)
-    console.error('Local commit kept; retry on next cycle.')
-    process.exit(2)
-  }
+  _push(msg)
 }
 
 // ── CLI ───────────────────────────────────────────────────────────────────────

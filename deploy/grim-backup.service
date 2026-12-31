@@ -1,0 +1,9 @@
+[Unit]
+Description=grim backup — nightly copies of the databases git does not cover
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/src/me/grimoire
+ExecStart=%h/.grimoire/bin/node bin/grim-backup.js
+StandardOutput=journal
+StandardError=journal

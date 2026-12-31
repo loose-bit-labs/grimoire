@@ -60,6 +60,19 @@ describe('grim librarian commit', () => {
     assert.ok(log[0].includes('init'), 'should not create a librarian commit when KB is clean')
   })
 
+  it('pushes commits left behind by a failed push, even when the KB is clean', () => {
+    const fix = _mkFixture()
+    tmpDir = fix.tmp; bareDir = fix.bare
+    process.env.GRIMOIRE_ROOT = tmpDir
+    execSync('git commit --allow-empty -m "unpushed"', { cwd: tmpDir, stdio: 'pipe' })
+    const r = execSync('node bin/grim-librarian.js commit', {
+      cwd: path.join(__dirname, '..'), encoding: 'utf8', stdio: 'pipe',
+    })
+    assert.match(r, /pushed/)
+    const head = dir => execSync('git rev-parse main', { cwd: dir, encoding: 'utf8' }).trim()
+    assert.equal(head(bareDir), head(tmpDir))
+  })
+
   it('commits new entity files and reports count', () => {
     const fix = _mkFixture()
     tmpDir = fix.tmp; bareDir = fix.bare
