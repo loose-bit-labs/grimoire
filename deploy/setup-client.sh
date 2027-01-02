@@ -11,6 +11,7 @@
 #   4. Seeds lbl-config bootstrap + fleet host resolution via grim
 #   5. Configures local DNS (systemd-resolved 99-lbl.conf)
 #   6. Activates git hooks (.githooks/pre-commit)
+#   6b. Stops Claude Code and Qwen Code deleting old chats (both default to 30 days)
 #   7. Configures Claude Code: MCP server + plugin
 #   7b. Configures Qwen Code: npm install -g @qwen-code/qwen-code@latest, links wrapper into ~/bin, grimoire skills + MCP
 #   8. Claude Code status line (grim dungeon HUD)
@@ -215,6 +216,14 @@ _activate_git_hooks() {
     || warn "git config failed — run manually: git config core.hooksPath .githooks"
 }
 
+# ── 5.5. Keep old chats ───────────────────────────────────────────────────────
+
+_keep_chats() {
+  step "Keeping old Claude Code and Qwen Code chats..."
+  node "$ENGINE_ROOT/lib/keep-chats.js" \
+    || warn "could not change every settings file — old chats may still be deleted after 30 days"
+}
+
 # ── 6. Claude Code — MCP + plugin ─────────────────────────────────────────────
 
 _configure_claude_code() {
@@ -379,8 +388,11 @@ _install_statusline() {
 const fs = require('fs');
 const f = process.env.CLAUDE_SETTINGS;
 let s = {};
-try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { s = {}; }
-if (s && typeof s === 'object' && !s.statusLine) {
+// Only a missing file counts as empty: a file we can't parse must not be overwritten.
+try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') s = null; }
+if (!s) {
+  process.stdout.write('unreadable');
+} else if (typeof s === 'object' && !s.statusLine) {
   s.statusLine = { type: 'command', command: 'node ~/.claude/statusline.js' };
   fs.writeFileSync(f, JSON.stringify(s, null, 2) + '\n');
   process.stdout.write('added');
@@ -391,6 +403,8 @@ NODE
 )
   if [[ "$result" == "added" ]]; then
     ok "statusLine registered in settings.json"
+  elif [[ "$result" == "unreadable" ]]; then
+    warn "$settings is not valid JSON — fix it, then rerun (left untouched)"
   else
     ok "statusLine already configured"
   fi
@@ -817,6 +831,7 @@ _main() {
   _seed_bootstrap_and_hosts
   _configure_dns
   _activate_git_hooks
+  _keep_chats
   _configure_claude_code
   # Node pin must come before qwen-code: it is npm-installed under the pinned node.
   _ensure_node_pin
