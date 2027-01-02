@@ -217,11 +217,33 @@ _activate_git_hooks() {
 }
 
 # ── 5.5. Keep old chats ───────────────────────────────────────────────────────
+#
+# Claude Code deletes transcripts after 30 days by default. Qwen Code does the same to subagent
+# transcripts, /rewind backups and debug logs. Neither has an "off" value (Claude rejects 0, Qwen
+# treats it as one hour), so set 100 years. A longer value is left alone.
 
 _keep_chats() {
   step "Keeping old Claude Code and Qwen Code chats..."
-  node "$ENGINE_ROOT/lib/keep-chats.js" \
-    || warn "could not change every settings file — old chats may still be deleted after 30 days"
+  ENGINE_ROOT="$ENGINE_ROOT" node <<'NODE' || warn "could not change every settings file — old chats may still be deleted after 30 days"
+const { readSettings, writeSettings } = require(process.env.ENGINE_ROOT + '/lib/qwen-hook');
+const DAYS = 36500;
+for (const [dir, section] of [['.claude', null], ['.qwen', 'general']]) {
+  const file = `${process.env.HOME}/${dir}/settings.json`;
+  try {
+    const settings = readSettings(file);
+    const where = section ? (settings[section] ??= {}) : settings;
+    const kept = where.cleanupPeriodDays >= DAYS;
+    if (!kept) {
+      where.cleanupPeriodDays = DAYS;
+      writeSettings(file, settings);
+    }
+    console.log(`  ${file}: ${kept ? 'already keeps chats' : `now keeps chats for ${DAYS} days`}`);
+  } catch (e) {
+    console.error(`  ${e.message}`);
+    process.exitCode = 1;
+  }
+}
+NODE
 }
 
 # ── 6. Claude Code — MCP + plugin ─────────────────────────────────────────────
